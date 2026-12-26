@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -27,9 +28,10 @@ const (
 
 // Plugin 同时实现 sdk.Plugin、sdk.AdapterProvider 与 sdk.Adapter。
 type Plugin struct {
-	in     io.Reader
-	out    io.Writer
-	logger *slog.Logger
+	in      io.Reader
+	out     io.Writer
+	logger  *slog.Logger
+	tracker *observe.Tracker
 
 	mu       sync.Mutex
 	emit     sdk.EmitFunc
@@ -49,13 +51,16 @@ func NewWithIO(in io.Reader, out io.Writer, logger *slog.Logger) *Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "adapter", "adapter", "local", "plugin_id", "adapter.local")
 	if in == nil {
 		in = strings.NewReader("")
 	}
 	if out == nil {
 		out = io.Discard
 	}
-	return &Plugin{in: in, out: out, logger: logger, done: make(chan struct{})}
+	tracker := observe.New("adapter.local", "adapter")
+	tracker.SetDetail("conversation", string(ConvID))
+	return &Plugin{in: in, out: out, logger: logger, tracker: tracker, done: make(chan struct{})}
 }
 
 func (p *Plugin) ID() string { return "adapter.local" }
@@ -81,6 +86,8 @@ func (p *Plugin) Start(ctx context.Context, emit sdk.EmitFunc) error {
 	p.mu.Lock()
 	p.emit = emit
 	p.mu.Unlock()
+	p.tracker.MarkStart()
+	p.logger.Info("local adapter started")
 	go p.readLoop(ctx)
 	return nil
 }
@@ -109,10 +116,15 @@ func (p *Plugin) readLoop(ctx context.Context) {
 		if emit == nil {
 			continue
 		}
+		p.tracker.Inc("events_received", 1)
+		p.tracker.Touch()
+		p.logger.Debug("local message received", "conversation_id", string(p.ConversationID()))
 		emit(ctx, p.Event(line))
 	}
 	if err := scanner.Err(); err != nil {
-		p.logger.Debug("local adapter read ended", "error", err)
+		p.tracker.Inc("errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("local adapter read failed", "error", err)
 	}
 }
 
@@ -120,13 +132,19 @@ func (p *Plugin) readLoop(ctx context.Context) {
 func (p *Plugin) handleCommand(line string) bool {
 	switch strings.TrimSpace(line) {
 	case "/exit", "/quit":
+		p.tracker.Inc("commands", 1)
+		p.logger.Info("local adapter exit command")
 		_ = p.Close()
 		return true
 	case "/help":
+		p.tracker.Inc("commands", 1)
 		p.writeOutput("本地命令：\n/help 显示帮助\n/clear 清空当前会话上下文\n/exit 退出")
 		return true
 	case "/clear":
+		p.tracker.Inc("commands", 1)
 		p.convGen.Add(1)
+		p.tracker.SetDetail("conversation", string(p.ConversationID()))
+		p.logger.Info("local conversation cleared", "conversation_id", string(p.ConversationID()))
 		p.writeOutput("已清空当前会话上下文，开始新会话")
 		return true
 	default:
@@ -186,7 +204,15 @@ func (p *Plugin) Send(ctx context.Context, action sdk.Action) error {
 	p.outMu.Lock()
 	defer p.outMu.Unlock()
 	_, err := fmt.Fprintln(p.out, strings.Join(lines, "\n"))
-	return err
+	if err != nil {
+		p.tracker.Inc("errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("local reply write failed", "error", err)
+		return err
+	}
+	p.tracker.Inc("replies_sent", 1)
+	p.tracker.Touch()
+	return nil
 }
 
 func (p *Plugin) Capabilities() []string { return []string{"text"} }
@@ -196,9 +222,14 @@ func (p *Plugin) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	p.mu.Unlock()
+	p.tracker.MarkStop()
+	p.logger.Info("local adapter stopped")
 	p.finish()
 	return nil
 }
+
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport { return p.tracker.Report() }
 
 func (p *Plugin) finish() {
 	p.doneOnce.Do(func() { close(p.done) })
@@ -213,3 +244,4 @@ func (p *Plugin) isClosed() bool {
 var _ sdk.Plugin = (*Plugin)(nil)
 var _ sdk.AdapterProvider = (*Plugin)(nil)
 var _ sdk.Adapter = (*Adapter)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)

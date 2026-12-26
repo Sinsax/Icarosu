@@ -74,7 +74,7 @@ func (r *actionRouter) Send(ctx context.Context, action sdk.Action) error {
 	}
 	a, ok := r.Adapter(adapterID)
 	if !ok {
-		r.logger.Warn("action has unknown adapter", "adapter", adapterID)
+		r.logger.Warn("action has unknown adapter", "adapter", adapterID, "turn_id", action.TurnID, "conversation_id", action.Conversation.ID)
 		return fmt.Errorf("unknown adapter %q", adapterID)
 	}
 	if r.metrics != nil {
@@ -93,10 +93,10 @@ func (r *actionRouter) Send(ctx context.Context, action sdk.Action) error {
 		if r.metrics != nil {
 			r.metrics.ActionErrors.Add(1)
 		}
-		r.logger.Warn("action send failed", "adapter", adapterID, "parts", len(action.Parts), "error", sendErr)
+		r.logger.Warn("action send failed", "adapter", adapterID, "turn_id", action.TurnID, "conversation_id", action.Conversation.ID, "parts", len(action.Parts), "error", sendErr)
 		return sendErr
 	}
-	r.logger.Debug("action sent", "adapter", adapterID, "parts", len(action.Parts))
+	r.logger.Debug("action sent", "adapter", adapterID, "turn_id", action.TurnID, "conversation_id", action.Conversation.ID, "parts", len(action.Parts))
 	return nil
 }
 

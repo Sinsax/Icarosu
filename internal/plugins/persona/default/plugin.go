@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"strings"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -21,31 +22,37 @@ type Config struct {
 }
 
 type Plugin struct {
-	cfg    Config
-	prompt string
+	cfg     Config
+	prompt  string
+	tracker *observe.Tracker
 }
 
-func defaultConfig() Config {
+// DefaultConfig 返回 persona.default 的默认配置。
+func DefaultConfig() Config {
 	return Config{
-		Name:          "小智",
+		Name:          "伊卡洛斯",
+		Nicknames:     []string{"伊卡洛斯", "icarosu"},
 		Personality:   "性格开朗，有点懒，喜欢吐槽，偶尔嘴贫，但不会冒犯别人。",
 		SpeakingStyle: "短句、口语化，像QQ群友一样自然；少用列表和总结。",
 		Background:    "你是一个常在群里水群的普通网友，不是客服，也不是助手。",
 	}
 }
 
-func New() sdk.Plugin { return NewWithConfig(defaultConfig()) }
+func New() sdk.Plugin { return NewWithConfig(DefaultConfig()) }
 
 func NewWithConfig(cfg Config) sdk.Plugin {
 	// 显式 system_prompt 优先；否则用结构化人格字段拼提示词，全空时使用默认人格。
 	prompt := strings.TrimSpace(cfg.SystemPrompt)
 	if prompt == "" {
-		if cfg.Name == "" && cfg.Personality == "" && cfg.SpeakingStyle == "" && cfg.Background == "" {
-			cfg = defaultConfig()
+		if cfg.Name == "" && cfg.Personality == "" && cfg.SpeakingStyle == "" && cfg.Background == "" && len(cfg.Nicknames) == 0 {
+			cfg = DefaultConfig()
 		}
 		prompt = buildPrompt(cfg)
 	}
-	return &Plugin{cfg: cfg, prompt: prompt}
+	tracker := observe.New("persona.default", "plugin")
+	tracker.SetDetail("name", cfg.Name)
+	tracker.SetDetail("prompt_length", len([]rune(prompt)))
+	return &Plugin{cfg: cfg, prompt: prompt, tracker: tracker}
 }
 
 func (p *Plugin) ID() string { return "persona.default" }
@@ -54,6 +61,8 @@ func (p *Plugin) Priority() int { return 100 }
 func (p *Plugin) Budget() int   { return 500 }
 
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	if p.prompt == "" {
 		return nil, nil
 	}
@@ -66,6 +75,9 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 }
 
 func (p *Plugin) Manual() string { return manual }
+
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport { return p.tracker.Report() }
 
 func buildPrompt(cfg Config) string {
 	parts := []string{
@@ -93,4 +105,5 @@ func buildPrompt(cfg Config) string {
 
 var _ sdk.Plugin = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ interface{ Manual() string } = (*Plugin)(nil)

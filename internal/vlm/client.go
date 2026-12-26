@@ -9,7 +9,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	"icarosu/internal/sdk"
 )
 
 // Config 是 VLM 图片识别客户端配置。
@@ -67,6 +71,14 @@ type Client struct {
 	config Config
 	http   *http.Client
 	logger *slog.Logger
+
+	requests atomic.Int64
+	errors   atomic.Int64
+	lastMS   atomic.Int64
+
+	mu        sync.RWMutex
+	lastError string
+	lastAt    time.Time
 }
 
 func NewClient(cfg Config, logger *slog.Logger) *Client {
@@ -123,8 +135,60 @@ func (c *Client) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Report 实现 sdk.Reporter，暴露 VLM 客户端运行状态（不包含密钥）。
+func (c *Client) Report(ctx context.Context) sdk.ModuleReport {
+	c.mu.RLock()
+	lastErr := c.lastError
+	lastAt := c.lastAt
+	c.mu.RUnlock()
+	report := sdk.ModuleReport{
+		ID:     "service.vlm",
+		Name:   "vlm",
+		Kind:   "service",
+		Status: "running",
+		Health: sdk.Healthy(),
+		Counters: map[string]int64{
+			"requests_total": c.requests.Load(),
+			"errors_total":   c.errors.Load(),
+		},
+		Details: map[string]any{
+			"model":           c.config.Model,
+			"base_url":        c.config.BaseURL,
+			"last_latency_ms": c.lastMS.Load(),
+		},
+	}
+	if !lastAt.IsZero() {
+		report.LastActivity = &lastAt
+	}
+	if lastErr != "" {
+		report.LastError = lastErr
+	}
+	return report
+}
+
 // Analyze 识别一张图片，返回是否适合收藏为表情包。
-func (c *Client) Analyze(ctx context.Context, imageURL, persona string) (*Result, error) {
+func (c *Client) Analyze(ctx context.Context, imageURL, persona string) (analysis *Result, err error) {
+	started := time.Now()
+	c.requests.Add(1)
+	defer func() {
+		ms := time.Since(started).Milliseconds()
+		c.lastMS.Store(ms)
+		if err != nil {
+			c.errors.Add(1)
+			now := time.Now()
+			c.mu.Lock()
+			c.lastError = err.Error()
+			c.lastAt = now
+			c.mu.Unlock()
+			c.logger.Warn("vlm analyze failed", "module", "vlm", "model", c.config.Model, "duration_ms", ms, "error", err)
+		} else {
+			now := time.Now()
+			c.mu.Lock()
+			c.lastAt = now
+			c.mu.Unlock()
+			c.logger.Info("vlm analyzed", "module", "vlm", "model", c.config.Model, "duration_ms", ms, "is_meme", analysis.IsMeme, "fits_persona", analysis.FitsPersona)
+		}
+	}()
 	if c.config.BaseURL == "" || c.config.Model == "" {
 		return nil, fmt.Errorf("vlm base_url/model is empty")
 	}

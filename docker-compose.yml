@@ -10,4 +10,4 @@ services:
       - ./data:/app/data
     environment:
       - TZ=Asia/Shanghai
-    command: ["-config", "/app/configs/config.yaml", "-onebot"]
+    command: ["serve", "--config", "/app/configs/core.yaml"]

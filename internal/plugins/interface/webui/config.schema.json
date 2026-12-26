@@ -1,8 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "enabled": {"type": "boolean", "default": true},
-    "addr": {"type": "string", "default": "127.0.0.1:8081"},
+    "addr": {"type": "string", "default": "127.0.0.1:8080"},
     "token": {"type": "string", "default": ""}
   },
   "additionalProperties": true

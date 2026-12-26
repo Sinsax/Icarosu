@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -20,7 +21,8 @@ type Config struct {
 	DeepPrompt    string `json:"deep_prompt"`
 }
 
-func defaultConfig() Config {
+// DefaultConfig 返回 drive.respond 的默认配置。
+func DefaultConfig() Config {
 	return Config{
 		StallEnabled:  true,
 		MinRunes:      40,
@@ -35,6 +37,7 @@ type Plugin struct {
 	agent   sdk.Agent
 	emitter sdk.Emitter
 	logger  *slog.Logger
+	tracker *observe.Tracker
 
 	mu  sync.Mutex
 	gen map[sdk.ConversationID]uint64
@@ -42,13 +45,14 @@ type Plugin struct {
 }
 
 func New() sdk.Plugin {
-	return NewWithDeps(defaultConfig(), nil, nil, nil)
+	return NewWithDeps(DefaultConfig(), nil, nil, nil)
 }
 
 func NewWithDeps(cfg Config, agent sdk.Agent, emitter sdk.Emitter, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "drive.respond")
 	if cfg.MinRunes <= 0 {
 		cfg.MinRunes = 40
 	}
@@ -56,13 +60,14 @@ func NewWithDeps(cfg Config, agent sdk.Agent, emitter sdk.Emitter, logger *slog.
 		cfg.MaxDeepRounds = 3
 	}
 	if cfg.StallReply == "" {
-		cfg.StallReply = defaultConfig().StallReply
+		cfg.StallReply = DefaultConfig().StallReply
 	}
 	return &Plugin{
 		cfg:     cfg,
 		agent:   agent,
 		emitter: emitter,
 		logger:  logger,
+		tracker: observe.New("drive.respond", "plugin"),
 		gen:     make(map[sdk.ConversationID]uint64),
 	}
 }
@@ -70,14 +75,19 @@ func NewWithDeps(cfg Config, agent sdk.Agent, emitter sdk.Emitter, logger *slog.
 func (p *Plugin) ID() string { return "drive.respond" }
 
 func (p *Plugin) Respond(ctx context.Context, turn *sdk.Turn) (string, error) {
+	p.tracker.Inc("requests", 1)
+	p.tracker.Touch()
 	ev := turn.Event
 	if ev.Kind == "agent.result" {
+		p.tracker.Inc("deep_results", 1)
 		if text := strings.TrimSpace(eventText(ev)); text != "" {
 			return text, nil
 		}
+		p.tracker.Inc("fallback", 1)
 		return "", sdk.ErrResponderFallback
 	}
 	if p.agent == nil || p.emitter == nil {
+		p.tracker.Inc("fallback", 1)
 		return "", sdk.ErrResponderFallback
 	}
 
@@ -91,8 +101,12 @@ func (p *Plugin) Respond(ctx context.Context, turn *sdk.Turn) (string, error) {
 	text := eventText(ev)
 	hard := p.cfg.StallEnabled && (len([]rune(text)) >= p.cfg.MinRunes || isAtBot(ev))
 	if !hard {
+		p.tracker.Inc("passthrough", 1)
 		return "", sdk.ErrResponderFallback
 	}
+	p.tracker.Inc("stall_replies", 1)
+	p.tracker.Inc("deep_started", 1)
+	p.logger.Debug("deep reply started", "turn_id", string(turn.ID), "conversation_id", string(conv))
 
 	// 先给出一句短反应，同时后台深度思考；结果通过事件回投。
 	messages := p.deepMessages(turn, text)
@@ -107,12 +121,16 @@ func (p *Plugin) Respond(ctx context.Context, turn *sdk.Turn) (string, error) {
 		Deadline:     60 * time.Second,
 	}, func(res sdk.AgentResult) {
 		if res.Err != nil {
+			p.tracker.Inc("deep_errors", 1)
+			p.tracker.SetError(res.Err)
+			p.logger.Warn("deep reply failed", "conversation_id", string(conv), "error", res.Err)
 			return
 		}
 		p.mu.Lock()
 		current := p.gen[conv]
 		p.mu.Unlock()
 		if current != gen {
+			p.tracker.Inc("stale_dropped", 1)
 			return // 会话已有新消息，丢弃过期结果
 		}
 		out := strings.TrimSpace(res.Text)
@@ -135,7 +153,9 @@ func (p *Plugin) Respond(ctx context.Context, turn *sdk.Turn) (string, error) {
 			},
 		}
 		if err := p.emitter.Emit(context.Background(), ev); err != nil {
-			p.logger.Debug("emit agent.result failed", "error", err)
+			p.tracker.Inc("deep_errors", 1)
+			p.tracker.SetError(err)
+			p.logger.Warn("emit agent.result failed", "conversation_id", string(conv), "error", err)
 		}
 	})
 
@@ -177,5 +197,9 @@ func eventText(ev sdk.Event) string {
 	return strings.TrimSpace(b.String())
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport { return p.tracker.Report() }
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Responder = (*Plugin)(nil)

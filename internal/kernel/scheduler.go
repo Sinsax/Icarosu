@@ -3,7 +3,9 @@ package kernel
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"icarosu/internal/sdk"
@@ -13,6 +15,13 @@ var (
 	ErrSchedulerClosed = errors.New("scheduler is closed")
 	ErrBackpressure    = errors.New("scheduler queue is full")
 )
+
+// SchedulerOptions 是调度器的可选观测参数。
+type SchedulerOptions struct {
+	Logger  *slog.Logger
+	Metrics *Metrics
+	IdleTTL time.Duration
+}
 
 // Scheduler 为每个会话保序、跨会话并行，并用全局 worker 信号量限制并发。
 type Scheduler struct {
@@ -25,6 +34,12 @@ type Scheduler struct {
 	idleTTL     time.Duration
 	janitorC    context.CancelFunc
 	janitorDone chan struct{}
+	logger      *slog.Logger
+	metrics     *Metrics
+
+	submitted atomic.Int64
+	processed atomic.Int64
+	dropped   atomic.Int64
 
 	mu     sync.Mutex
 	queues map[sdk.ConversationID]*conversationQueue
@@ -59,14 +74,24 @@ func NewScheduler(ctx context.Context, workers, buffer int, handler func(context
 
 // NewSchedulerWithIdle 允许自定义空闲会话队列回收时间（测试/运维用）。
 func NewSchedulerWithIdle(ctx context.Context, workers, buffer int, idleTTL time.Duration, handler func(context.Context, sdk.Event) error) *Scheduler {
+	return NewSchedulerWithOptions(ctx, workers, buffer, handler, SchedulerOptions{IdleTTL: idleTTL})
+}
+
+// NewSchedulerWithOptions 创建带日志与指标上报的调度器。
+func NewSchedulerWithOptions(ctx context.Context, workers, buffer int, handler func(context.Context, sdk.Event) error, opts SchedulerOptions) *Scheduler {
 	if workers <= 0 {
 		workers = 4
 	}
 	if buffer <= 0 {
 		buffer = 32
 	}
+	idleTTL := opts.IdleTTL
 	if idleTTL <= 0 {
 		idleTTL = 10 * time.Minute
+	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
 	}
 	sctx, cancel := context.WithCancel(ctx)
 	s := &Scheduler{
@@ -79,6 +104,8 @@ func NewSchedulerWithIdle(ctx context.Context, workers, buffer int, idleTTL time
 		janitorDone: make(chan struct{}),
 		sem:         make(chan struct{}, workers),
 		queues:      make(map[sdk.ConversationID]*conversationQueue),
+		logger:      logger,
+		metrics:     opts.Metrics,
 	}
 	jctx, jcancel := context.WithCancel(context.Background())
 	s.janitorC = jcancel
@@ -106,6 +133,7 @@ func (s *Scheduler) janitor(ctx context.Context) {
 					q.closed = true
 					close(q.done)
 					delete(s.queues, id)
+					s.logger.Debug("scheduler reclaimed idle queue", "conversation", id)
 				}
 				q.mu.Unlock()
 			}
@@ -120,20 +148,72 @@ func (s *Scheduler) QueueCount() int {
 	return len(s.queues)
 }
 
+// SchedulerStats 是调度器累计统计快照。
+type SchedulerStats struct {
+	Submitted int64
+	Processed int64
+	Dropped   int64
+}
+
+// Stats 返回调度器累计统计。
+func (s *Scheduler) Stats() SchedulerStats {
+	return SchedulerStats{
+		Submitted: s.submitted.Load(),
+		Processed: s.processed.Load(),
+		Dropped:   s.dropped.Load(),
+	}
+}
+
+// QueuedEvents 返回当前各会话队列中等待处理的事件总数。
+func (s *Scheduler) QueuedEvents() int {
+	s.mu.Lock()
+	queues := make([]*conversationQueue, 0, len(s.queues))
+	for _, q := range s.queues {
+		queues = append(queues, q)
+	}
+	s.mu.Unlock()
+	total := 0
+	for _, q := range queues {
+		total += len(q.jobs)
+	}
+	return total
+}
+
 func (s *Scheduler) Submit(ctx context.Context, ev sdk.Event) error {
+	s.submitted.Add(1)
+	if s.metrics != nil {
+		s.metrics.SchedulerSubmitted.Add(1)
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		q, err := s.queueFor(ev.Conversation.ID)
 		if err != nil {
+			s.dropped.Add(1)
+			if s.metrics != nil {
+				s.metrics.SchedulerDropped.Add(1)
+			}
 			return err
 		}
 		err = q.submit(ctx, ev)
 		if !errors.Is(err, ErrSchedulerClosed) {
+			if err != nil {
+				s.dropped.Add(1)
+				if s.metrics != nil {
+					s.metrics.SchedulerDropped.Add(1)
+				}
+				s.logger.Warn("event submit failed", "event", ev.ID, "conversation", ev.Conversation.ID, "error", err)
+			} else {
+				s.logger.Debug("event submitted", "event", ev.ID, "conversation", ev.Conversation.ID, "kind", ev.Kind)
+			}
 			return err
 		}
 		s.mu.Lock()
 		closed := s.closed
 		s.mu.Unlock()
 		if closed {
+			s.dropped.Add(1)
+			if s.metrics != nil {
+				s.metrics.SchedulerDropped.Add(1)
+			}
 			return ErrSchedulerClosed
 		}
 		// 队列被 janitor 回收；换新队列重试。
@@ -204,10 +284,20 @@ func (s *Scheduler) process(q *conversationQueue, ev sdk.Event) {
 	if s.handler == nil {
 		return
 	}
+	started := time.Now()
 	defer func() {
-		_ = recover() // 单个 handler panic 不应杀死 worker；不在这里记录日志（无 logger）。
+		if r := recover(); r != nil {
+			s.logger.Error("scheduler handler panic", "event", ev.ID, "conversation", ev.Conversation.ID, "panic", r)
+		}
+		s.processed.Add(1)
+		if s.metrics != nil {
+			s.metrics.SchedulerProcessed.Add(1)
+		}
+		s.logger.Debug("event processed", "event", ev.ID, "conversation", ev.Conversation.ID, "duration_ms", time.Since(started).Milliseconds())
 	}()
-	_ = s.handler(s.ctx, ev)
+	if err := s.handler(s.ctx, ev); err != nil {
+		s.logger.Debug("event handler returned error", "event", ev.ID, "conversation", ev.Conversation.ID, "error", err)
+	}
 }
 
 func (q *conversationQueue) submit(ctx context.Context, ev sdk.Event) error {
@@ -272,6 +362,7 @@ func (s *Scheduler) Close(ctx context.Context) error {
 		queues = append(queues, q)
 	}
 	s.mu.Unlock()
+	s.logger.Debug("scheduler closing", "queues", len(queues))
 
 	for _, q := range queues {
 		q.close()
@@ -286,6 +377,7 @@ func (s *Scheduler) Close(ctx context.Context) error {
 	case <-done:
 	case <-ctx.Done():
 		s.cancel()
+		s.logger.Warn("scheduler close timed out", "error", ctx.Err())
 		return ctx.Err()
 	}
 	s.cancel()

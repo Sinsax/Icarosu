@@ -121,7 +121,7 @@ type Responder interface {
 | 插件 | 实现接口 | 说明 |
 |---|---|---|
 | `adapter.local` | `AdapterProvider`（`Start/Stop`） | **默认**本地直接循环：stdin 每行一条消息，回复写 stdout；支持 `/help`、`/clear`、`/exit` |
-| `adapter.onebot` | `AdapterProvider`（`Start/Stop`） | 可选 OneBot v11 接入（`-onebot`），提供 `MemberDirectory`，客户端内嵌在 adapter 包内 |
+| `adapter.onebot` | `AdapterProvider`（`Start/Stop` + `Reporter`） | OneBot v11 接入（`serve` 模式装配，可在 WebUI 中动态启停/重启/修改配置并持久化），提供 `MemberDirectory`，客户端内嵌在 adapter 包内 |
 | `persona.default` | `ContextProvider`（Priority 100 / Budget 500） | 人格提示词：`system_prompt` 优先，否则由结构化人格字段拼出 |
 | `memory.recent` | `ContextProvider` + `Observer` + `TurnHook` | 最近消息窗口（含助手回复；无 Store 时作为 tiered 的回退） |
 | `memory.tiered` | `ContextProvider` + `Observer` + `TurnHook` + `ToolProvider` | 分层记忆、`memory_recall`/`memory_save` |
@@ -134,14 +134,16 @@ type Responder interface {
 | `renderer.default` | `Renderer` | 文本 Action |
 | `tool.time` / `tool.system` | `ToolProvider` | 内置工具 |
 | `interface.admin` | `ToolProvider` | `admin_*`、`read_manual`（AdminOnly） |
-| `interface.webui` | `Start/Stop` + `Health` | 只读状态页 |
+| `interface.webui` | `Start/Stop` + `Health` + `Reporter` | 内置 Web 管理台与 API：状态/模块/日志/插件/Trace、适配器启停与配置持久化 |
 | `reflection.membersync` / `steal` / `summarizer` / `stylelearn` / `jargonlearn` / `replylog` | `Observer` 等 | 旁路输入 |
 
 ## 6. 配置与启动装配
 
-- 单文件 `config.yaml`：顶层 `plugins:<插件ID>` 段；缺失时回退旧字段（`persona.default`、`drive.attention`、`governance.*`、`interface.webui` 等）。
-- `config.Load` 的 canonical 顺序包含 `plugins`，已有 `plugins:` 段不会触发回写。
-- 装配顺序：`k := kernel.New(...)` → `deps.Runner, deps.Agent, deps.Emitter = k.Runner(), k.Agent(), k.Emitter()` → `standard.Build(deps)` → `k.Register(...)` → `k.Start(ctx)`。
-- 适配器：`cmd/icarosu` 默认装配 `adapter.local`（本地直接循环，无需 OneBot/QQ 配置）；只有 `-onebot` 才装配 `adapter.onebot`。`standard.Build` 不包含任何 adapter。
+- 配置拆分为 `configs/core.yaml`（核心 + 内置插件 `plugins.<id>`）与 `configs/providers.yaml`（providers + llm/vlm 选择）；第三方插件配置放 `configs/plugins/<id>.yaml`（文件名即插件 ID）。模板为 `core.example.yaml` / `providers.example.yaml`，`config.Load` 只读，不做迁移、规范化回写或备份。
+- `config.Config.Plugin(id, dst)` 先查 core 的 `plugins.<id>`，再查外部插件目录；找不到时返回 `found=false`，由 runtime 使用插件自己的 `DefaultConfig()`。
+- 装配顺序：`internal/runtime.New` 解析 providers、创建 LLM/VLM/store/meme、按 `DefaultConfig()` + `cfg.Plugin` 加载内置配置 → `k := kernel.New(...)` → `deps.Runner, deps.Agent, deps.Emitter = k.Runner(), k.Agent(), k.Emitter()` → `standard.Build(deps)` → `k.Register(...)` → `k.Start(ctx)`。
+- CLI 入口 `cmd/icarosu` 只调用 `internal/cli`：`chat`、`ask`、`serve`、`config init|validate|show`、`version`、`help`；`internal/runtime` 提供 `New/Start/Stop/HandleEvent/Ask/WebUIAddr/Logs/ModuleReports`，供 CLI 与未来 WebUI/GUI 复用。
+- 适配器：`chat`/`ask` 装配 `adapter.local`；`serve` 始终启动 WebUI 并装配 `adapter.onebot`（由 `enabled` 决定启动时是否连接，可在 WebUI 中动态管理）；`standard.Build` 不包含任何 adapter。
+- 可观测性：`internal/logger` 的结构化日志（stderr + 内存缓冲）、`internal/observe.Tracker` 的模块上报、内核 `ModuleReports` 与服务/插件 `Report`，由 runtime 的 `adminView` 合并后暴露给 WebUI 与 Admin 工具。
 - 关闭插件 = 启动时不注册；不做运行时启停/热重载。
-- 本地直接循环：`local.New(log)` 从 stdin 读一行 → `local:main` 会话的 `message.created`（本地用户、管理员）→ 正常回合 → 回复写回 stdout；`/clear` 切换到新的会话 ID 以清空上下文，`/exit` 退出；EOF 后进程退出。
+- 本地直接循环：`local.NewWithIO` 从输入流读一行 → `local:main` 会话的 `message.created`（本地用户、管理员）→ 正常回合 → 回复写回输出流；`/clear` 切换到新的会话 ID 以清空上下文，`/exit` 退出；EOF 后进程退出。

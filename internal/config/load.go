@@ -1,13 +1,24 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
 
+var (
+	coreTopLevelKeys      = map[string]bool{"version": true, "providers_file": true, "plugins_dir": true, "log": true, "store": true, "queue": true, "plugins": true}
+	providersTopLevelKeys = map[string]bool{"providers": true, "llm": true, "vlm": true}
+)
+
+// Load 读取 core.yaml（version 1），并解析 providers 文件与外部插件配置。
+// Load 只读，不会改写任何配置文件。
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -16,7 +27,249 @@ func Load(path string) (*Config, error) {
 		}
 		return nil, err
 	}
+	root, err := parseRoot(data, path)
+	if err != nil {
+		return nil, err
+	}
+	version, err := readVersion(root)
+	if err != nil {
+		return nil, err
+	}
+	if version != CurrentVersion {
+		if version == 12 {
+			return nil, fmt.Errorf("unsupported config version 12: old v12 config is no longer supported; create a new config from configs/core.example.yaml (version %d)", CurrentVersion)
+		}
+		return nil, fmt.Errorf("unsupported config version %d: expected version %d", version, CurrentVersion)
+	}
+	if err := checkTopLevelKeys(root, coreTopLevelKeys, path); err != nil {
+		return nil, err
+	}
 
+	def := Default()
+	raw := coreFile{
+		Version:       def.Version,
+		ProvidersFile: def.ProvidersFile,
+		PluginsDir:    def.PluginsDir,
+		Log:           def.Log,
+		Store:         def.Store,
+		Queue:         def.Queue,
+	}
+	if err := decodeStrict(data, &raw, path); err != nil {
+		return nil, err
+	}
+	cfg := &Config{
+		Version:       raw.Version,
+		ProvidersFile: raw.ProvidersFile,
+		PluginsDir:    raw.PluginsDir,
+		Log:           raw.Log,
+		Store:         raw.Store,
+		Queue:         raw.Queue,
+		Plugins:       raw.Plugins,
+		External:      map[string]yaml.Node{},
+	}
+	if cfg.Plugins == nil {
+		cfg.Plugins = map[string]yaml.Node{}
+	}
+
+	baseDir := filepath.Dir(path)
+	if cfg.ProvidersFile != "" {
+		providersPath := resolvePath(baseDir, cfg.ProvidersFile)
+		if err := loadProvidersFile(cfg, providersPath); err != nil {
+			return nil, err
+		}
+	} else {
+		cfg.Providers = map[string]ProviderConfig{}
+	}
+	if cfg.PluginsDir != "" {
+		if err := loadExternalPlugins(cfg, resolvePath(baseDir, cfg.PluginsDir)); err != nil {
+			return nil, err
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("validate config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+type coreFile struct {
+	Version       int                  `yaml:"version"`
+	ProvidersFile string               `yaml:"providers_file"`
+	PluginsDir    string               `yaml:"plugins_dir"`
+	Log           LogConfig            `yaml:"log"`
+	Store         StoreConfig          `yaml:"store"`
+	Queue         QueueConfig          `yaml:"queue"`
+	Plugins       map[string]yaml.Node `yaml:"plugins"`
+}
+
+type fileLLMConfig struct {
+	Provider       string  `yaml:"provider"`
+	Model          string  `yaml:"model"`
+	Temperature    float64 `yaml:"temperature"`
+	MaxTokens      int     `yaml:"max_tokens"`
+	TimeoutSeconds int     `yaml:"timeout_seconds"`
+	LogCache       bool    `yaml:"log_cache"`
+}
+
+type fileVLMConfig struct {
+	Provider       string `yaml:"provider"`
+	Model          string `yaml:"model"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+	Prompt         string `yaml:"prompt"`
+}
+
+type providersFile struct {
+	Providers map[string]ProviderConfig `yaml:"providers"`
+	LLM       fileLLMConfig             `yaml:"llm"`
+	VLM       fileVLMConfig             `yaml:"vlm"`
+}
+
+func loadProvidersFile(cfg *Config, path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("providers file %q not found: %w", path, err)
+		}
+		return fmt.Errorf("load providers file %q: %w", path, err)
+	}
+	root, err := parseRoot(data, path)
+	if err != nil {
+		return err
+	}
+	if err := checkTopLevelKeys(root, providersTopLevelKeys, path); err != nil {
+		return err
+	}
+	def := Default()
+	raw := providersFile{
+		Providers: map[string]ProviderConfig{},
+		LLM: fileLLMConfig{
+			Provider:       def.LLM.Provider,
+			Model:          def.LLM.Model,
+			Temperature:    def.LLM.Temperature,
+			MaxTokens:      def.LLM.MaxTokens,
+			TimeoutSeconds: def.LLM.TimeoutSeconds,
+			LogCache:       def.LLM.LogCache,
+		},
+		VLM: fileVLMConfig{
+			Provider:       def.VLM.Provider,
+			Model:          def.VLM.Model,
+			TimeoutSeconds: def.VLM.TimeoutSeconds,
+			Prompt:         def.VLM.Prompt,
+		},
+	}
+	if err := decodeStrict(data, &raw, path); err != nil {
+		return err
+	}
+	if raw.Providers == nil {
+		raw.Providers = map[string]ProviderConfig{}
+	}
+	cfg.Providers = raw.Providers
+	cfg.LLM = LLMConfig{
+		Provider:       raw.LLM.Provider,
+		Model:          raw.LLM.Model,
+		Temperature:    raw.LLM.Temperature,
+		MaxTokens:      raw.LLM.MaxTokens,
+		TimeoutSeconds: raw.LLM.TimeoutSeconds,
+		LogCache:       raw.LLM.LogCache,
+	}
+	vlmNode := findMappingValue(root, "vlm")
+	if vlmNode == nil || vlmNode.Kind != yaml.MappingNode {
+		cfg.VLM = VLMConfig{}
+	} else {
+		cfg.VLM = VLMConfig{
+			Provider:       raw.VLM.Provider,
+			Model:          raw.VLM.Model,
+			TimeoutSeconds: raw.VLM.TimeoutSeconds,
+			Prompt:         raw.VLM.Prompt,
+		}
+	}
+	if err := resolveConfigProviders(cfg); err != nil {
+		return err
+	}
+	return nil
+}
+
+func resolveConfigProviders(cfg *Config) error {
+	baseURL, apiKey, err := resolveProvider("llm", cfg.LLM.Provider, cfg.LLM.Model, cfg.Providers)
+	if err != nil {
+		return err
+	}
+	cfg.LLM.BaseURL = baseURL
+	cfg.LLM.APIKey = apiKey
+	if cfg.VLM.Provider == "" && cfg.VLM.Model == "" {
+		return nil
+	}
+	baseURL, apiKey, err = resolveProvider("vlm", cfg.VLM.Provider, cfg.VLM.Model, cfg.Providers)
+	if err != nil {
+		return err
+	}
+	cfg.VLM.BaseURL = baseURL
+	cfg.VLM.APIKey = apiKey
+	return nil
+}
+
+// Validate 检查配置是否满足启动条件。
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("config is nil")
+	}
+	if c.Version != CurrentVersion {
+		return fmt.Errorf("unsupported config version %d: expected version %d", c.Version, CurrentVersion)
+	}
+	switch strings.ToLower(c.Log.Level) {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("log.level must be one of debug/info/warn/error, got %q", c.Log.Level)
+	}
+	if c.Queue.Workers <= 0 {
+		return fmt.Errorf("queue.workers must be > 0")
+	}
+	if c.Queue.Buffer <= 0 {
+		return fmt.Errorf("queue.buffer must be > 0")
+	}
+	if c.Store.DSN != "" {
+		if c.Store.Driver == "" {
+			return fmt.Errorf("store.driver must not be empty when store.dsn is set")
+		}
+		if c.Store.Driver != "sqlite" {
+			return fmt.Errorf("unsupported store.driver %q", c.Store.Driver)
+		}
+	}
+	for id, node := range c.Plugins {
+		if err := validatePluginNode(id, node); err != nil {
+			return err
+		}
+	}
+	for id, node := range c.External {
+		if err := validatePluginNode(id, node); err != nil {
+			return err
+		}
+	}
+	for name, p := range c.Providers {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("provider name must not be empty")
+		}
+		if strings.TrimSpace(p.BaseURL) == "" {
+			return fmt.Errorf("provider %q base_url must not be empty", name)
+		}
+		for _, m := range p.Models {
+			if m.Name == "" {
+				return fmt.Errorf("provider %q has a model with empty name", name)
+			}
+			if m.Kind != "llm" && m.Kind != "vlm" {
+				return fmt.Errorf("provider %q model %q kind must be llm or vlm", name, m.Name)
+			}
+		}
+	}
+	if err := validateLLM(c.LLM, c.Providers); err != nil {
+		return err
+	}
+	if err := validateVLM(c.VLM, c.Providers); err != nil {
+		return err
+	}
+	return nil
+}
+
+func parseRoot(data []byte, path string) (*yaml.Node, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
@@ -24,332 +277,65 @@ func Load(path string) (*Config, error) {
 	if len(doc.Content) == 0 {
 		return nil, fmt.Errorf("config file %q is empty", path)
 	}
-
 	root := doc.Content[0]
 	if root.Kind != yaml.MappingNode {
 		return nil, fmt.Errorf("config file %q root must be a mapping", path)
 	}
+	return root, nil
+}
 
-	version, err := nodeVersion(root)
-	if err != nil {
-		return nil, err
+func readVersion(root *yaml.Node) (int, error) {
+	node := findMappingValue(root, "version")
+	if node == nil {
+		return 0, fmt.Errorf("config version is missing; expected version %d", CurrentVersion)
 	}
-	if version > CurrentVersion {
-		return nil, fmt.Errorf("config version %d is newer than supported version %d", version, CurrentVersion)
+	var version int
+	if err := node.Decode(&version); err != nil {
+		return 0, fmt.Errorf("invalid config version: %w", err)
 	}
+	return version, nil
+}
 
-	if version < CurrentVersion {
-		if err := migrateNode(root, version); err != nil {
-			return nil, err
-		}
-		canonicalize(root)
-
-		migrated, err := yaml.Marshal(&doc)
-		if err != nil {
-			return nil, fmt.Errorf("marshal migrated config %q: %w", path, err)
-		}
-		if err := writeWithBackup(path, data, migrated); err != nil {
-			return nil, err
-		}
-		data = migrated
-	} else if !isCanonical(root) {
-		canonicalize(root)
-
-		normalized, err := yaml.Marshal(&doc)
-		if err != nil {
-			return nil, fmt.Errorf("marshal normalized config %q: %w", path, err)
-		}
-		if err := writeWithBackup(path, data, normalized); err != nil {
-			return nil, err
-		}
-		data = normalized
-	}
-
-	cfg := &Config{}
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("parse migrated config %q: %w", path, err)
-	}
-	if findMappingValue(root, "llm_config_file") == nil {
-		cfg.LLMConfigFile = Default().LLMConfigFile
-	}
-
-	if cfg.LLMConfigFile != "" {
-		providerPath := cfg.LLMConfigFile
-		if !filepath.IsAbs(providerPath) {
-			if _, err := os.Stat(providerPath); err != nil {
-				providerPath = filepath.Join(filepath.Dir(path), providerPath)
+func checkTopLevelKeys(root *yaml.Node, allowed map[string]bool, path string) error {
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key := root.Content[i].Value
+		if !allowed[key] {
+			if path != "" {
+				return fmt.Errorf("config %q has unknown top-level field %q", path, key)
 			}
+			return fmt.Errorf("unknown top-level field %q", key)
 		}
-		providerCfg, err := loadProviderFile(providerPath)
-		if err != nil {
-			return nil, err
-		}
-		if providerCfg.LLM.Provider != "" || providerCfg.LLM.BaseURL != "" || providerCfg.LLM.Model != "" || providerCfg.LLM.APIKey != "" {
-			cfg.LLM = providerCfg.LLM
-		}
-		if providerCfg.VLM.Provider != "" || providerCfg.VLM.BaseURL != "" || providerCfg.VLM.Model != "" || providerCfg.VLM.APIKey != "" {
-			cfg.VLM = providerCfg.VLM
-		}
-		if err := applyProviderFile(cfg, providerCfg); err != nil {
-			return nil, err
-		}
-	}
-
-	applyProviderDefaults(cfg)
-	applyDefaults(cfg, root)
-
-	return cfg, nil
-}
-
-// applyDefaults 只补充配置文件中“缺失”的字段，避免覆盖用户显式设置的零值。
-func applyDefaults(cfg *Config, root *yaml.Node) {
-	def := Default()
-
-	if cfg.Version == 0 {
-		cfg.Version = CurrentVersion
-	}
-	if cfg.LLMConfigFile == "" && findMappingValue(root, "llm_config_file") == nil {
-		cfg.LLMConfigFile = def.LLMConfigFile
-	}
-	if !cfg.DryRun && findMappingValue(root, "dry_run") == nil {
-		cfg.DryRun = def.DryRun
-	}
-
-	botNode := findMappingValue(root, "bot")
-	if cfg.Bot.SelfID == 0 && (botNode == nil || findMappingValue(botNode, "self_id") == nil) {
-		cfg.Bot.SelfID = def.Bot.SelfID
-	}
-	if len(cfg.Bot.AdminIDs) == 0 && (botNode == nil || findMappingValue(botNode, "admin_ids") == nil) {
-		cfg.Bot.AdminIDs = append([]int64(nil), def.Bot.AdminIDs...)
-	}
-	if cfg.Bot.Name == "" && (botNode == nil || findMappingValue(botNode, "name") == nil) {
-		cfg.Bot.Name = def.Bot.Name
-	}
-	if len(cfg.Bot.Nicknames) == 0 && (botNode == nil || findMappingValue(botNode, "nicknames") == nil) {
-		cfg.Bot.Nicknames = append([]string(nil), def.Bot.Nicknames...)
-	}
-	if cfg.Bot.Personality == "" && (botNode == nil || findMappingValue(botNode, "personality") == nil) {
-		cfg.Bot.Personality = def.Bot.Personality
-	}
-	if cfg.Bot.SpeakingStyle == "" && (botNode == nil || findMappingValue(botNode, "speaking_style") == nil) {
-		cfg.Bot.SpeakingStyle = def.Bot.SpeakingStyle
-	}
-	if cfg.Bot.Background == "" && (botNode == nil || findMappingValue(botNode, "background") == nil) {
-		cfg.Bot.Background = def.Bot.Background
-	}
-	if len(cfg.Bot.Interests) == 0 && (botNode == nil || findMappingValue(botNode, "interests") == nil) {
-		cfg.Bot.Interests = append([]string(nil), def.Bot.Interests...)
-	}
-	if !cfg.Bot.MentionReply && (botNode == nil || findMappingValue(botNode, "mention_reply") == nil) {
-		cfg.Bot.MentionReply = def.Bot.MentionReply
-	}
-	if len(cfg.Bot.Keywords) == 0 && (botNode == nil || findMappingValue(botNode, "keywords") == nil) {
-		cfg.Bot.Keywords = append([]string(nil), def.Bot.Keywords...)
-	}
-	if cfg.Bot.RandomProbability == 0 && (botNode == nil || findMappingValue(botNode, "random_probability") == nil) {
-		cfg.Bot.RandomProbability = def.Bot.RandomProbability
-	}
-	if !cfg.Bot.InterestReply && (botNode == nil || findMappingValue(botNode, "interest_reply") == nil) {
-		cfg.Bot.InterestReply = def.Bot.InterestReply
-	}
-	if cfg.Bot.CooldownSeconds == 0 && (botNode == nil || findMappingValue(botNode, "cooldown_seconds") == nil) {
-		cfg.Bot.CooldownSeconds = def.Bot.CooldownSeconds
-	}
-	if len(cfg.Bot.GroupRules) == 0 && (botNode == nil || findMappingValue(botNode, "group_rules") == nil) {
-		cfg.Bot.GroupRules = append([]string(nil), def.Bot.GroupRules...)
-	}
-	if len(cfg.Bot.Forbidden) == 0 && (botNode == nil || findMappingValue(botNode, "forbidden") == nil) {
-		cfg.Bot.Forbidden = append([]string(nil), def.Bot.Forbidden...)
-	}
-	if cfg.Bot.SystemPrompt == "" && (botNode == nil || findMappingValue(botNode, "system_prompt") == nil) {
-		cfg.Bot.SystemPrompt = def.Bot.SystemPrompt
-	}
-
-	filterNode := findMappingValue(root, "filter")
-	if !cfg.Filter.Enabled && (filterNode == nil || findMappingValue(filterNode, "enabled") == nil) {
-		cfg.Filter.Enabled = def.Filter.Enabled
-	}
-	if cfg.Filter.Mode == "" && (filterNode == nil || findMappingValue(filterNode, "mode") == nil) {
-		cfg.Filter.Mode = def.Filter.Mode
-	}
-	if len(cfg.Filter.GroupIDs) == 0 && (filterNode == nil || findMappingValue(filterNode, "group_ids") == nil) {
-		cfg.Filter.GroupIDs = append([]int64(nil), def.Filter.GroupIDs...)
-	}
-	if len(cfg.Filter.UserIDs) == 0 && (filterNode == nil || findMappingValue(filterNode, "user_ids") == nil) {
-		cfg.Filter.UserIDs = append([]int64(nil), def.Filter.UserIDs...)
-	}
-
-	memoryNode := findMappingValue(root, "memory")
-	if cfg.Memory.ShortTermSize == 0 && (memoryNode == nil || findMappingValue(memoryNode, "short_term_size") == nil) {
-		cfg.Memory.ShortTermSize = def.Memory.ShortTermSize
-	}
-	if !cfg.Memory.LongTermEnabled && (memoryNode == nil || findMappingValue(memoryNode, "long_term_enabled") == nil) {
-		cfg.Memory.LongTermEnabled = def.Memory.LongTermEnabled
-	}
-	if cfg.Memory.ContextMaxAgeMinutes == 0 && (memoryNode == nil || findMappingValue(memoryNode, "context_max_age_minutes") == nil) {
-		cfg.Memory.ContextMaxAgeMinutes = def.Memory.ContextMaxAgeMinutes
-	}
-	if cfg.Memory.SummaryThreshold == 0 && (memoryNode == nil || findMappingValue(memoryNode, "summary_threshold") == nil) {
-		cfg.Memory.SummaryThreshold = def.Memory.SummaryThreshold
-	}
-	if cfg.Memory.SummaryIntervalMinutes == 0 && (memoryNode == nil || findMappingValue(memoryNode, "summary_interval_minutes") == nil) {
-		cfg.Memory.SummaryIntervalMinutes = def.Memory.SummaryIntervalMinutes
-	}
-
-	rateLimitNode := findMappingValue(root, "rate_limit")
-	if cfg.RateLimit.Rate == 0 && (rateLimitNode == nil || findMappingValue(rateLimitNode, "rate") == nil) {
-		cfg.RateLimit.Rate = def.RateLimit.Rate
-	}
-	if cfg.RateLimit.Burst == 0 && (rateLimitNode == nil || findMappingValue(rateLimitNode, "burst") == nil) {
-		cfg.RateLimit.Burst = def.RateLimit.Burst
-	}
-
-	queueNode := findMappingValue(root, "queue")
-	if cfg.Queue.Workers == 0 && (queueNode == nil || findMappingValue(queueNode, "workers") == nil) {
-		cfg.Queue.Workers = def.Queue.Workers
-	}
-	if cfg.Queue.Buffer == 0 && (queueNode == nil || findMappingValue(queueNode, "buffer") == nil) {
-		cfg.Queue.Buffer = def.Queue.Buffer
-	}
-
-	storeNode := findMappingValue(root, "store")
-	if cfg.Store.Driver == "" && (storeNode == nil || findMappingValue(storeNode, "driver") == nil) {
-		cfg.Store.Driver = def.Store.Driver
-	}
-	if cfg.Store.DSN == "" && (storeNode == nil || findMappingValue(storeNode, "dsn") == nil) {
-		cfg.Store.DSN = def.Store.DSN
-	}
-
-	vlmNode := findMappingValue(root, "vlm")
-	if cfg.VLM.Provider == "" && (vlmNode == nil || findMappingValue(vlmNode, "provider") == nil) {
-		cfg.VLM.Provider = def.VLM.Provider
-	}
-	if cfg.VLM.BaseURL == "" && (vlmNode == nil || findMappingValue(vlmNode, "base_url") == nil) {
-		cfg.VLM.BaseURL = def.VLM.BaseURL
-	}
-	if cfg.VLM.Model == "" && (vlmNode == nil || findMappingValue(vlmNode, "model") == nil) {
-		cfg.VLM.Model = def.VLM.Model
-	}
-	if cfg.VLM.TimeoutSeconds == 0 && (vlmNode == nil || findMappingValue(vlmNode, "timeout_seconds") == nil) {
-		cfg.VLM.TimeoutSeconds = def.VLM.TimeoutSeconds
-	}
-	if cfg.VLM.Prompt == "" && (vlmNode == nil || findMappingValue(vlmNode, "prompt") == nil) {
-		cfg.VLM.Prompt = def.VLM.Prompt
-	}
-
-	memeNode := findMappingValue(root, "meme")
-	if cfg.Meme.Directory == "" && (memeNode == nil || findMappingValue(memeNode, "directory") == nil) {
-		cfg.Meme.Directory = def.Meme.Directory
-	}
-	if cfg.Meme.StealProbability == 0 && (memeNode == nil || findMappingValue(memeNode, "steal_probability") == nil) {
-		cfg.Meme.StealProbability = def.Meme.StealProbability
-	}
-
-	attentionNode := findMappingValue(root, "attention")
-	if !cfg.Attention.Enabled && (attentionNode == nil || findMappingValue(attentionNode, "enabled") == nil) {
-		cfg.Attention.Enabled = def.Attention.Enabled
-	}
-	if cfg.Attention.MaxScore == 0 && (attentionNode == nil || findMappingValue(attentionNode, "max_score") == nil) {
-		cfg.Attention.MaxScore = def.Attention.MaxScore
-	}
-	if cfg.Attention.DecayPerMinute == 0 && (attentionNode == nil || findMappingValue(attentionNode, "decay_per_minute") == nil) {
-		cfg.Attention.DecayPerMinute = def.Attention.DecayPerMinute
-	}
-	if cfg.Attention.BoostAtBot == 0 && (attentionNode == nil || findMappingValue(attentionNode, "boost_at_bot") == nil) {
-		cfg.Attention.BoostAtBot = def.Attention.BoostAtBot
-	}
-	if cfg.Attention.BoostMention == 0 && (attentionNode == nil || findMappingValue(attentionNode, "boost_mention") == nil) {
-		cfg.Attention.BoostMention = def.Attention.BoostMention
-	}
-	if cfg.Attention.BoostInterest == 0 && (attentionNode == nil || findMappingValue(attentionNode, "boost_interest") == nil) {
-		cfg.Attention.BoostInterest = def.Attention.BoostInterest
-	}
-	if cfg.Attention.BoostBotReplied == 0 && (attentionNode == nil || findMappingValue(attentionNode, "boost_bot_replied") == nil) {
-		cfg.Attention.BoostBotReplied = def.Attention.BoostBotReplied
-	}
-	if cfg.Attention.TripHoldSeconds == 0 && (attentionNode == nil || findMappingValue(attentionNode, "trip_hold_seconds") == nil) {
-		cfg.Attention.TripHoldSeconds = def.Attention.TripHoldSeconds
-	}
-
-	webuiNode := findMappingValue(root, "webui")
-	if !cfg.WebUI.Enabled && (webuiNode == nil || findMappingValue(webuiNode, "enabled") == nil) {
-		cfg.WebUI.Enabled = def.WebUI.Enabled
-	}
-	if cfg.WebUI.Addr == "" && (webuiNode == nil || findMappingValue(webuiNode, "addr") == nil) {
-		cfg.WebUI.Addr = def.WebUI.Addr
-	}
-	if cfg.WebUI.Token == "" && (webuiNode == nil || findMappingValue(webuiNode, "token") == nil) {
-		cfg.WebUI.Token = def.WebUI.Token
-	}
-
-	qqNode := findMappingValue(root, "qq")
-	onebotNode := findMappingValue(qqNode, "onebot")
-	if findMappingValue(onebotNode, "ws_url") == nil && cfg.QQ.OneBot.WSURL == "" {
-		cfg.QQ.OneBot.WSURL = def.QQ.OneBot.WSURL
-	}
-
-	llmNode := findMappingValue(root, "llm")
-	if cfg.LLM.Provider == "" && (llmNode == nil || findMappingValue(llmNode, "provider") == nil) {
-		cfg.LLM.Provider = def.LLM.Provider
-	}
-	if cfg.LLM.BaseURL == "" && (llmNode == nil || findMappingValue(llmNode, "base_url") == nil) {
-		cfg.LLM.BaseURL = def.LLM.BaseURL
-	}
-	if cfg.LLM.Model == "" && (llmNode == nil || findMappingValue(llmNode, "model") == nil) {
-		cfg.LLM.Model = def.LLM.Model
-	}
-	if cfg.LLM.Temperature == 0 && (llmNode == nil || findMappingValue(llmNode, "temperature") == nil) {
-		cfg.LLM.Temperature = def.LLM.Temperature
-	}
-	if cfg.LLM.MaxTokens == 0 && (llmNode == nil || findMappingValue(llmNode, "max_tokens") == nil) {
-		cfg.LLM.MaxTokens = def.LLM.MaxTokens
-	}
-	if cfg.LLM.TimeoutSeconds == 0 && (llmNode == nil || findMappingValue(llmNode, "timeout_seconds") == nil) {
-		cfg.LLM.TimeoutSeconds = def.LLM.TimeoutSeconds
-	}
-	if !cfg.LLM.CachePrefix && (llmNode == nil || findMappingValue(llmNode, "cache_prefix") == nil) {
-		cfg.LLM.CachePrefix = def.LLM.CachePrefix
-	}
-	if cfg.LLM.CacheMaxTokens == 0 && (llmNode == nil || findMappingValue(llmNode, "cache_max_tokens") == nil) {
-		cfg.LLM.CacheMaxTokens = def.LLM.CacheMaxTokens
-	}
-	if !cfg.LLM.LogCache && (llmNode == nil || findMappingValue(llmNode, "log_cache") == nil) {
-		cfg.LLM.LogCache = def.LLM.LogCache
-	}
-
-	logNode := findMappingValue(root, "log")
-	if findMappingValue(logNode, "level") == nil && cfg.Log.Level == "" {
-		cfg.Log.Level = def.Log.Level
-	}
-}
-
-// Validate 检查关键配置是否满足启动条件。
-func (c *Config) Validate() error {
-	if c.Bot.SelfID == 0 {
-		return fmt.Errorf("bot.self_id must not be empty")
-	}
-	if c.Memory.LongTermEnabled && c.Store.DSN == "" {
-		return fmt.Errorf("store.dsn must not be empty when long_term_enabled is true")
-	}
-	if c.WebUI.Enabled && c.WebUI.Addr == "" {
-		return fmt.Errorf("webui.addr must not be empty when webui.enabled is true")
 	}
 	return nil
 }
 
-func nodeVersion(root *yaml.Node) (int, error) {
-	v := findMappingValue(root, "version")
-	if v == nil {
-		// 没有 version 字段视为 v1，触发自动迁移。
-		return 1, nil
+func decodeStrict(data []byte, dst any, path string) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(dst); err != nil {
+		return fmt.Errorf("parse config %q: %w", path, err)
 	}
-
-	var n int
-	if err := v.Decode(&n); err != nil {
-		return 0, fmt.Errorf("invalid config version: %w", err)
+	if err := dec.Decode(&struct{}{}); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("parse config %q: %w", path, err)
 	}
-	return n, nil
+	return nil
 }
 
-// migrateNode 把旧版本节点迁移到当前版本。
-// 使用 yaml.Node 操作可以尽量保留原配置文件里的注释。
+func findMappingValue(node *yaml.Node, key string) *yaml.Node {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return resolveAlias(node.Content[i+1])
+		}
+	}
+	return nil
+}
+
+func resolvePath(baseDir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
+	}
+	return filepath.Join(baseDir, path)
+}

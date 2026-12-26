@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -21,7 +22,8 @@ type Config struct {
 	ToolAffinity  map[string]string `json:"tool_affinity"` // 工具名 -> 情绪标签
 }
 
-func defaultConfig() Config {
+// DefaultConfig 返回 drive.emotion 的默认配置。
+func DefaultConfig() Config {
 	return Config{
 		FastTrack:     true,
 		PositiveWords: []string{"哈哈", "谢谢", "喜欢", "棒", "可爱", "好耶"},
@@ -36,27 +38,29 @@ type Plugin struct {
 	runner  sdk.Runner
 	emitter sdk.Emitter
 	logger  *slog.Logger
+	tracker *observe.Tracker
 
 	mu     sync.Mutex
 	states map[sdk.ConversationID]sdk.EmotionState
 }
 
 func New() sdk.Plugin {
-	return NewWithDeps(defaultConfig(), nil, nil, nil, nil)
+	return NewWithDeps(DefaultConfig(), nil, nil, nil, nil)
 }
 
 func NewWithDeps(cfg Config, llm sdk.LLM, runner sdk.Runner, emitter sdk.Emitter, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "drive.emotion")
 	if len(cfg.PositiveWords) == 0 {
-		cfg.PositiveWords = defaultConfig().PositiveWords
+		cfg.PositiveWords = DefaultConfig().PositiveWords
 	}
 	if len(cfg.NegativeWords) == 0 {
-		cfg.NegativeWords = defaultConfig().NegativeWords
+		cfg.NegativeWords = DefaultConfig().NegativeWords
 	}
 	if cfg.StylePrefix == "" {
-		cfg.StylePrefix = defaultConfig().StylePrefix
+		cfg.StylePrefix = DefaultConfig().StylePrefix
 	}
 	return &Plugin{
 		cfg:     cfg,
@@ -64,6 +68,7 @@ func NewWithDeps(cfg Config, llm sdk.LLM, runner sdk.Runner, emitter sdk.Emitter
 		runner:  runner,
 		emitter: emitter,
 		logger:  logger,
+		tracker: observe.New("drive.emotion", "plugin"),
 		states:  make(map[sdk.ConversationID]sdk.EmotionState),
 	}
 }
@@ -75,6 +80,8 @@ func (p *Plugin) Budget() int   { return 200 }
 
 // Observe 快轨：关键词打分；慢轨：异步 LLM 评估。
 func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
+	p.tracker.Inc("observed", 1)
+	p.tracker.Touch()
 	if ev.Kind == "emotion.appraised" {
 		p.applyAppraisal(ev)
 		return
@@ -90,6 +97,7 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 		p.fastTrack(ev.Conversation.ID, text)
 	}
 	if p.runner != nil && p.emitter != nil && p.llm != nil {
+		p.tracker.Inc("slow_appraisals", 1)
 		conv := ev.Conversation
 		p.runner.Go(ctx, sdk.Job{
 			Name:      "emotion_appraisal",
@@ -101,6 +109,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 				{Role: "user", Content: text},
 			})
 			if err != nil {
+				p.tracker.Inc("slow_errors", 1)
+				p.tracker.SetError(err)
 				return err
 			}
 			var out struct {
@@ -127,8 +137,12 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 				},
 			}
 			if err := p.emitter.Emit(context.Background(), ev); err != nil {
-				p.logger.Debug("emit emotion.appraised failed", "error", err)
+				p.tracker.Inc("slow_errors", 1)
+				p.tracker.SetError(err)
+				p.logger.Warn("emit emotion.appraised failed", "conversation_id", string(conv.ID), "error", err)
+				return nil
 			}
+			p.tracker.Inc("slow_results", 1)
 			return nil
 		})
 	}
@@ -149,6 +163,7 @@ func (p *Plugin) fastTrack(conv sdk.ConversationID, text string) {
 	if delta == 0 {
 		return
 	}
+	p.tracker.Inc("fast_track_updates", 1)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	st := p.states[conv]
@@ -160,6 +175,7 @@ func (p *Plugin) fastTrack(conv sdk.ConversationID, text string) {
 }
 
 func (p *Plugin) applyAppraisal(ev sdk.Event) {
+	p.tracker.Inc("appraisals", 1)
 	parse := func(key string) float64 {
 		var v float64
 		_, _ = fmt.Sscanf(ev.Meta[key], "%f", &v)
@@ -326,7 +342,20 @@ func eventText(ev sdk.Event) string {
 	return strings.TrimSpace(b.String())
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	report.Details = map[string]any{
+		"conversations": len(p.states),
+		"fast_track":    p.cfg.FastTrack,
+	}
+	p.mu.Unlock()
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.ToolSelector = (*Plugin)(nil)

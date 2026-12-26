@@ -1,0 +1,26 @@
+# Icarosu providers 配置模板
+# 用法：cp configs/providers.example.yaml configs/providers.yaml 后填入真实 api_key；
+# providers.yaml 已被 .gitignore / .dockerignore 忽略。
+providers:
+  deepseek:
+    base_url: "https://api.deepseek.com/v1"
+    api_key: ""
+    models:
+      - name: "deepseek-chat"
+        kind: "llm"
+      - name: "deepseek-vl2"
+        kind: "vlm"
+
+llm:
+  provider: "deepseek"
+  model: "deepseek-chat"
+  temperature: 0.95
+  max_tokens: 500
+  timeout_seconds: 30
+  log_cache: true
+
+vlm:
+  provider: "deepseek"
+  model: "deepseek-vl2"
+  timeout_seconds: 30
+  prompt: "你是一个通用图片理解助手。描述这张图片的内容，并判断它是否适合作为群聊表情包/梗图，以及是否符合 bot 的人设。只输出 JSON：{\"description\":\"图片内容描述\",\"is_meme\":true/false,\"fits_persona\":true/false,\"reason\":\"简短原因\",\"tags\":[\"标签\"],\"name\":\"表情名\"}"

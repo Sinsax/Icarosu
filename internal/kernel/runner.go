@@ -45,6 +45,7 @@ func (r *backgroundRunner) Go(ctx context.Context, job sdk.Job, fn func(context.
 	if r.closed {
 		r.mu.Unlock()
 		r.kernel.metrics.JobsDropped.Add(1)
+		r.kernel.moduleLogger("runner").Warn("background job dropped", "job", job.Name, "reason", "runner closed")
 		return func() {}
 	}
 	if job.CancelKey != "" {
@@ -70,6 +71,7 @@ func (r *backgroundRunner) Go(ctx context.Context, job sdk.Job, fn func(context.
 	r.mu.Unlock()
 
 	r.kernel.metrics.JobsStarted.Add(1)
+	r.kernel.moduleLogger("runner").Debug("background job started", "job", job.Name, "cancel_key", job.CancelKey)
 	go func() {
 		defer r.wg.Done()
 		defer func() {
@@ -83,7 +85,7 @@ func (r *backgroundRunner) Go(ctx context.Context, job sdk.Job, fn func(context.
 		}()
 		defer func() {
 			if rec := recover(); rec != nil {
-				r.kernel.opts.Logger.Error("background job panic", "job", job.Name, "panic", rec)
+				r.kernel.moduleLogger("runner").Error("background job panic", "job", job.Name, "panic", rec)
 				r.kernel.metrics.JobsFailed.Add(1)
 			}
 		}()
@@ -94,12 +96,21 @@ func (r *backgroundRunner) Go(ctx context.Context, job sdk.Job, fn func(context.
 		case <-jobCtx.Done():
 			return
 		}
+		started := time.Now()
 		if err := fn(jobCtx); err != nil {
 			r.kernel.metrics.JobsFailed.Add(1)
-			r.kernel.opts.Logger.Debug("background job failed", "job", job.Name, "error", err)
+			r.kernel.moduleLogger("runner").Warn("background job failed", "job", job.Name, "duration_ms", time.Since(started).Milliseconds(), "error", err)
+		} else {
+			r.kernel.moduleLogger("runner").Debug("background job completed", "job", job.Name, "duration_ms", time.Since(started).Milliseconds())
 		}
 	}()
 	return jobCancel
+}
+
+func (r *backgroundRunner) inflightCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.inflight)
 }
 
 func (r *backgroundRunner) reopen() {
@@ -138,6 +149,7 @@ type agentRunner struct {
 func newAgentRunner(k *Kernel) *agentRunner { return &agentRunner{kernel: k} }
 
 func (a *agentRunner) Go(ctx context.Context, req sdk.AgentRequest, done func(sdk.AgentResult)) (cancel func()) {
+	a.kernel.metrics.AgentTasks.Add(1)
 	job := sdk.Job{Name: req.Name, CancelKey: req.CancelKey, Deadline: req.Deadline}
 	return a.kernel.runner.Go(ctx, job, func(jobCtx context.Context) error {
 		res := a.run(jobCtx, req)
@@ -183,10 +195,13 @@ func (a *agentRunner) run(ctx context.Context, req sdk.AgentRequest) sdk.AgentRe
 	messages := append([]sdk.Message(nil), req.Messages...)
 	reply, err := engine.GenerateWithContext(ctx, turn, messages, req.Tools, maxRounds, req.NextContext)
 	if err != nil {
+		a.kernel.metrics.AgentErrors.Add(1)
 		trace.Errors = append(trace.Errors, sdk.TraceError{Stage: "agent", Code: "agent_error", Message: err.Error()})
 		a.kernel.addTrace(*trace)
+		a.kernel.moduleLogger("agent").Warn("agent task failed", "job", req.Name, "turn_id", trace.TurnID, "parent_turn_id", req.ParentTurn, "conversation_id", req.Conversation.ID, "duration_ms", trace.LatencyMS, "error", err)
 		return sdk.AgentResult{Trace: *trace, Err: err}
 	}
 	a.kernel.addTrace(*trace)
+	a.kernel.moduleLogger("agent").Info("agent task completed", "job", req.Name, "turn_id", trace.TurnID, "parent_turn_id", req.ParentTurn, "conversation_id", req.Conversation.ID, "duration_ms", trace.LatencyMS)
 	return sdk.AgentResult{Text: reply, Trace: *trace}
 }

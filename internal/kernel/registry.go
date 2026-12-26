@@ -4,13 +4,17 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"icarosu/internal/sdk"
 )
 
 type pluginRecord struct {
-	plugin sdk.Plugin
-	health sdk.Health
+	plugin    sdk.Plugin
+	health    sdk.Health
+	running   bool
+	startedAt time.Time
+	lastError string
 }
 
 type registry struct {

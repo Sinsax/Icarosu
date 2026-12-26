@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/plugins/reflection/internal/async"
 	"icarosu/internal/sdk"
 )
@@ -19,6 +20,7 @@ type Plugin struct {
 	mu          sync.Mutex
 	members_    sdk.MemberDirectory
 	logger      *slog.Logger
+	tracker     *observe.Tracker
 	cfg         Config
 	members     map[sdk.ConversationID][]sdk.Member
 	lastSync    map[sdk.ConversationID]time.Time
@@ -28,18 +30,25 @@ type Plugin struct {
 	wg          async.Group
 }
 
-func New() sdk.Plugin { return NewWithMembers(nil, Config{IntervalMinutes: 60}, nil) }
+// DefaultConfig 返回 reflection.membersync 的默认配置。
+func DefaultConfig() Config {
+	return Config{IntervalMinutes: 60}
+}
+
+func New() sdk.Plugin { return NewWithMembers(nil, DefaultConfig(), nil) }
 
 func NewWithMembers(members sdk.MemberDirectory, cfg Config, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "reflection.membersync")
 	if cfg.IntervalMinutes <= 0 {
 		cfg.IntervalMinutes = 60
 	}
 	p := &Plugin{
 		members_:    members,
 		logger:      logger,
+		tracker:     observe.New("reflection.membersync", "plugin"),
 		cfg:         cfg,
 		members:     make(map[sdk.ConversationID][]sdk.Member),
 		lastSync:    make(map[sdk.ConversationID]time.Time),
@@ -78,6 +87,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 	}
 	p.lastAttempt[ev.Conversation.ID] = now
 	p.mu.Unlock()
+	p.tracker.Inc("sync_started", 1)
+	p.tracker.Touch()
 	p.wg.Go(func() { p.sync(ev.Conversation) })
 }
 
@@ -89,16 +100,22 @@ func (p *Plugin) sync(conv sdk.Conversation) {
 	defer cancel()
 	members, err := p.members_.ListMembers(ctx, conv)
 	if err != nil {
-		p.logger.Debug("member sync failed", "conversation", conv.ID, "error", err)
+		p.tracker.Inc("sync_errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Debug("member sync failed", "conversation_id", string(conv.ID), "error", err)
 		return
 	}
 	p.mu.Lock()
 	p.members[conv.ID] = members
 	p.lastSync[conv.ID] = time.Now()
 	p.mu.Unlock()
+	p.tracker.Inc("synced", 1)
+	p.tracker.Touch()
 }
 
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	p.mu.Lock()
 	members := append([]sdk.Member(nil), p.members[turn.Event.Conversation.ID]...)
 	p.mu.Unlock()
@@ -129,7 +146,26 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 func (p *Plugin) Priority() int { return 30 }
 func (p *Plugin) Budget() int   { return 400 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	conversations := len(p.members)
+	members := 0
+	for _, list := range p.members {
+		members += len(list)
+	}
+	p.mu.Unlock()
+	report.Details = map[string]any{
+		"conversations":    conversations,
+		"members":          members,
+		"interval_minutes": p.cfg.IntervalMinutes,
+	}
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.Stopper = (*Plugin)(nil)

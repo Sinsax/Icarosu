@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand"
 	"net"
 	"net/http"
@@ -12,15 +13,24 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"icarosu/internal/sdk"
 )
 
 // Store 是本地表情包库。
 type Store struct {
 	dir          string
 	allowPrivate bool
+	logger       *slog.Logger
 	mu           sync.RWMutex
 	items        []string
+
+	saved   atomic.Int64
+	errors  atomic.Int64
+	lastErr atomic.Value
+	lastAt  atomic.Int64
 }
 
 type Option func(*Store)
@@ -44,7 +54,7 @@ func OpenWithOptions(dir string, opts ...Option) (*Store, error) {
 		return nil, fmt.Errorf("read meme dir: %w", err)
 	}
 
-	s := &Store{dir: dir}
+	s := &Store{dir: dir, logger: slog.Default().With("module", "meme")}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -54,6 +64,7 @@ func OpenWithOptions(dir string, opts ...Option) (*Store, error) {
 		}
 		s.items = append(s.items, filepath.Join(dir, entry.Name()))
 	}
+	s.logger.Info("meme store opened", "directory", dir, "items", len(s.items))
 	return s, nil
 }
 
@@ -83,8 +94,42 @@ func validateRemoteURL(raw string, allowPrivate bool) error {
 	return nil
 }
 
+// Report 实现 sdk.Reporter。
+func (s *Store) Report(ctx context.Context) sdk.ModuleReport {
+	report := sdk.ModuleReport{
+		ID:     "service.meme",
+		Name:   "meme",
+		Kind:   "service",
+		Status: "running",
+		Health: sdk.Healthy(),
+		Counters: map[string]int64{
+			"saved_total":  s.saved.Load(),
+			"errors_total": s.errors.Load(),
+		},
+		Details: map[string]any{
+			"directory": s.dir,
+			"items":     s.Count(),
+		},
+	}
+	if raw, ok := s.lastErr.Load().(string); ok && raw != "" {
+		report.LastError = raw
+	}
+	if ns := s.lastAt.Load(); ns > 0 {
+		at := time.Unix(0, ns)
+		report.LastActivity = &at
+	}
+	return report
+}
+
 // SaveFromURL 下载一张图片并保存到表情库。
-func (s *Store) SaveFromURL(ctx context.Context, url string) (string, error) {
+func (s *Store) SaveFromURL(ctx context.Context, url string) (savedPath string, err error) {
+	defer func() {
+		if err != nil {
+			s.errors.Add(1)
+			s.lastErr.Store(err.Error())
+			s.logger.Warn("meme save failed", "error", err)
+		}
+	}()
 	if url == "" {
 		return "", fmt.Errorf("empty image url")
 	}
@@ -137,6 +182,9 @@ func (s *Store) SaveFromURL(ctx context.Context, url string) (string, error) {
 	s.mu.Lock()
 	s.items = append(s.items, path)
 	s.mu.Unlock()
+	s.saved.Add(1)
+	s.lastAt.Store(time.Now().UnixNano())
+	s.logger.Info("meme saved", "path", path, "items", s.Count())
 	return path, nil
 }
 
@@ -149,6 +197,8 @@ func (s *Store) Random() (string, error) {
 	}
 	return s.items[rand.Intn(len(s.items))], nil
 }
+
+var _ sdk.Reporter = (*Store)(nil)
 
 // Read 读取表情包文件内容。
 func (s *Store) Read(path string) ([]byte, error) {

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 	"icarosu/internal/store"
 )
@@ -26,26 +27,29 @@ type Config struct {
 	MinConfidence   float64 `json:"min_confidence"`
 }
 
-func defaultConfig() Config {
+// DefaultConfig 返回 reflection.learning 的默认配置。
+func DefaultConfig() Config {
 	return Config{MaxContextItems: 10, MinConfidence: 0.5}
 }
 
 type Plugin struct {
-	store  Store
-	llm    sdk.LLM
-	logger *slog.Logger
-	cfg    Config
+	store   Store
+	llm     sdk.LLM
+	logger  *slog.Logger
+	tracker *observe.Tracker
+	cfg     Config
 
 	mu     sync.Mutex
 	active map[sdk.ConversationID][]store.LearningItemRecord
 }
 
-func New() sdk.Plugin { return NewWithStore(nil, defaultConfig(), nil, nil) }
+func New() sdk.Plugin { return NewWithStore(nil, DefaultConfig(), nil, nil) }
 
 func NewWithStore(st Store, cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "reflection.learning")
 	if cfg.MaxContextItems <= 0 {
 		cfg.MaxContextItems = 10
 	}
@@ -53,11 +57,12 @@ func NewWithStore(st Store, cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Pl
 		cfg.MinConfidence = 0.5
 	}
 	return &Plugin{
-		store:  st,
-		llm:    llm,
-		logger: logger,
-		cfg:    cfg,
-		active: make(map[sdk.ConversationID][]store.LearningItemRecord),
+		store:   st,
+		llm:     llm,
+		logger:  logger,
+		tracker: observe.New("reflection.learning", "plugin"),
+		cfg:     cfg,
+		active:  make(map[sdk.ConversationID][]store.LearningItemRecord),
 	}
 }
 
@@ -75,6 +80,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 	if len([]rune(text)) < 6 || len([]rune(text)) > 200 {
 		return
 	}
+	p.tracker.Inc("sampled", 1)
+	p.tracker.Touch()
 	conv := ev.Conversation.ID
 	go p.extract(conv, text)
 }
@@ -98,7 +105,9 @@ func (p *Plugin) extract(conv sdk.ConversationID, text string) {
 		{Role: "user", Content: prompt},
 	})
 	if err != nil {
-		p.logger.Debug("learning extract failed", "conversation", conv, "error", err)
+		p.tracker.Inc("extract_errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("learning extract failed", "conversation_id", string(conv), "error", err)
 		return
 	}
 	var result struct {
@@ -125,7 +134,12 @@ func (p *Plugin) extract(conv sdk.ConversationID, text string) {
 		Confidence: result.Confidence,
 		Status:     status,
 	}); err != nil {
-		p.logger.Warn("save learning item failed", "error", err)
+		p.tracker.Inc("save_errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("save learning item failed", "conversation_id", string(conv), "error", err)
+	} else {
+		p.tracker.Inc("learned", 1)
+		p.tracker.Touch()
 	}
 	p.mu.Lock()
 	delete(p.active, conv)
@@ -134,6 +148,8 @@ func (p *Plugin) extract(conv sdk.ConversationID, text string) {
 
 // Provide 注入当前会话的学习条目。
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	conv := turn.Event.Conversation.ID
 	p.mu.Lock()
 	items := append([]store.LearningItemRecord(nil), p.active[conv]...)
@@ -174,6 +190,8 @@ func (p *Plugin) Tools() []sdk.Tool {
 				`"content":{"type":"string"},"trigger":{"type":"string"},` +
 				`"confidence":{"type":"number"}},"required":["content"]}`),
 			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_teach_calls", 1)
+				p.tracker.Touch()
 				if p.store == nil {
 					return sdk.ToolResult{}, fmt.Errorf("learning store is not configured")
 				}
@@ -219,6 +237,8 @@ func (p *Plugin) Tools() []sdk.Tool {
 				`"action":{"type":"string","enum":["list","approve","archive"],"default":"list"},` +
 				`"id":{"type":"string"},"status":{"type":"string"}}}`),
 			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_review_calls", 1)
+				p.tracker.Touch()
 				if p.store == nil {
 					return sdk.ToolResult{}, fmt.Errorf("learning store is not configured")
 				}
@@ -277,7 +297,21 @@ func eventText(ev sdk.Event) string {
 	return strings.TrimSpace(b.String())
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	report.Details = map[string]any{
+		"cached_conversations": len(p.active),
+		"max_context_items":    p.cfg.MaxContextItems,
+		"min_confidence":       p.cfg.MinConfidence,
+	}
+	p.mu.Unlock()
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.ToolProvider = (*Plugin)(nil)

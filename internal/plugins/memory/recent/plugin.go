@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -20,13 +21,14 @@ type entry struct {
 }
 
 type Plugin struct {
-	mu     sync.Mutex
-	byConv map[sdk.ConversationID][]entry
-	limit  int
+	mu      sync.Mutex
+	byConv  map[sdk.ConversationID][]entry
+	limit   int
+	tracker *observe.Tracker
 }
 
 func New() sdk.Plugin {
-	return &Plugin{byConv: make(map[sdk.ConversationID][]entry), limit: defaultLimit}
+	return &Plugin{byConv: make(map[sdk.ConversationID][]entry), limit: defaultLimit, tracker: observe.New("memory.recent", "plugin")}
 }
 
 func (p *Plugin) ID() string { return "memory.recent" }
@@ -40,6 +42,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 		return
 	}
 	p.appendEntry(ev.Conversation.ID, entry{eventID: ev.ID, actor: ev.Actor.Name, text: text})
+	p.tracker.Inc("observed", 1)
+	p.tracker.Touch()
 }
 
 // BeforeTurn 实现 sdk.TurnHook；当前消息由 Observe 写入。
@@ -65,6 +69,8 @@ func (p *Plugin) AfterTurn(ctx context.Context, turn *sdk.Turn, res sdk.TurnResu
 			continue
 		}
 		p.appendEntry(turn.Event.Conversation.ID, entry{actor: assistantName, text: text})
+		p.tracker.Inc("assistant_recorded", 1)
+		p.tracker.Touch()
 	}
 	return nil
 }
@@ -84,6 +90,8 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 	p.mu.Lock()
 	list := append([]entry(nil), p.byConv[turn.Event.Conversation.ID]...)
 	p.mu.Unlock()
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	if len(list) == 0 {
 		return nil, nil
 	}
@@ -124,7 +132,26 @@ func eventText(ev sdk.Event) string {
 	return strings.TrimSpace(b.String())
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	conversations := len(p.byConv)
+	entries := 0
+	for _, list := range p.byConv {
+		entries += len(list)
+	}
+	p.mu.Unlock()
+	report.Details = map[string]any{
+		"conversations": conversations,
+		"entries":       entries,
+		"limit":         p.limit,
+	}
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.TurnHook = (*Plugin)(nil)

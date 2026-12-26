@@ -1,7 +1,6 @@
 package config_test
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,643 +9,300 @@ import (
 	"icarosu/internal/config"
 )
 
-func writeTempConfig(t *testing.T, content string) string {
+func writeFile(t *testing.T, path, content string) {
 	t.Helper()
-
-	dir, err := os.MkdirTemp(".", ".config-test-")
-	if err != nil {
-		t.Fatalf("create temp dir: %v", err)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
 	}
-	t.Cleanup(func() {
-		_ = os.RemoveAll(dir)
-	})
-
-	// 默认不加载独立 provider 文件，除非测试显式配置 llm_config_file
-	if !strings.Contains(content, "llm_config_file:") {
-		content += "\nllm_config_file: \"\"\n"
-	}
-
-	path := filepath.Join(dir, "config.yaml")
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatalf("write temp config: %v", err)
+		t.Fatalf("write %s: %v", path, err)
 	}
-	return path
 }
 
-func TestLoadMigratesV1ToCurrent(t *testing.T) {
-	old := `# keep this comment
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-    access_token: ""
-    self_id: 123
+func newConfigDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "core.yaml"), `version: 1
+providers_file: "providers.yaml"
+plugins_dir: "plugins"
 log:
   level: "debug"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-
-	if cfg.Version != config.CurrentVersion {
-		t.Fatalf("expected version %d, got %d", config.CurrentVersion, cfg.Version)
-	}
-	if cfg.Bot.SelfID != 123 {
-		t.Fatalf("expected self_id to be migrated to bot, got %d", cfg.Bot.SelfID)
-	}
-	if cfg.Log.Level != "debug" {
-		t.Fatalf("expected log level to be preserved, got %q", cfg.Log.Level)
-	}
-	if cfg.LLM.BaseURL == "" || cfg.LLM.Model == "" {
-		t.Fatalf("expected LLM defaults to be filled, got %+v", cfg.LLM)
-	}
-	if cfg.Bot.Name == "" || cfg.Bot.Personality == "" || cfg.Bot.SpeakingStyle == "" {
-		t.Fatalf("expected bot persona defaults to be filled, got %+v", cfg.Bot)
-	}
-	if cfg.Filter.Mode != "allow" || cfg.Filter.Enabled || len(cfg.Filter.UserIDs) != 0 {
-		t.Fatalf("expected filter defaults to be filled, got %+v", cfg.Filter)
-	}
-	if !cfg.Bot.MentionReply || !cfg.Bot.InterestReply || len(cfg.Bot.Keywords) != 0 {
-		t.Fatalf("expected trigger defaults to be filled, got %+v", cfg.Bot)
-	}
-	if cfg.Memory.ShortTermSize != 20 || !cfg.Memory.LongTermEnabled {
-		t.Fatalf("expected memory defaults to be filled, got %+v", cfg.Memory)
-	}
-	if cfg.Store.Driver != "sqlite" || cfg.Store.DSN == "" {
-		t.Fatalf("expected store defaults to be filled, got %+v", cfg.Store)
-	}
-	if cfg.VLM.Model == "" || cfg.VLM.Prompt == "" || cfg.VLM.BaseURL == "" {
-		t.Fatalf("expected vlm defaults to be filled, got %+v", cfg.VLM)
-	}
-	if cfg.Meme.Directory == "" || cfg.Meme.StealProbability == 0 {
-		t.Fatalf("expected meme defaults to be filled, got %+v", cfg.Meme)
-	}
-	if !cfg.Attention.Enabled || cfg.Attention.MaxScore == 0 || cfg.Attention.BoostAtBot == 0 || cfg.Attention.TripHoldSeconds == 0 {
-		t.Fatalf("expected attention defaults to be filled, got %+v", cfg.Attention)
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
-	}
-	if !strings.Contains(string(data), "version: 12") {
-		t.Fatalf("migrated config should contain version: 12\n%s", data)
-	}
-	if strings.Contains(string(data), "!!float") {
-		t.Fatalf("migrated config should not contain !!float tags\n%s", data)
-	}
-	if !strings.Contains(string(data), "llm:") {
-		t.Fatalf("migrated config should contain llm section\n%s", data)
-	}
-	if !strings.Contains(string(data), "bot:") {
-		t.Fatalf("migrated config should contain bot section\n%s", data)
-	}
-	if !strings.Contains(string(data), "# keep this comment") {
-		t.Fatalf("migrated config should preserve comments\n%s", data)
-	}
-
-	if _, err := os.Stat(path + ".bak"); err != nil {
-		t.Fatalf("expected backup file to exist: %v", err)
-	}
-}
-
-func TestLoadMigratesV2ToCurrent(t *testing.T) {
-	old := `version: 2
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-    access_token: ""
-    self_id: 123
-llm:
-  base_url: "https://example.com/v1"
-  api_key: "key"
-  model: "my-model"
-  temperature: 0.5
-  max_tokens: 100
-  timeout_seconds: 10
-  system_prompt: "旧的自定义提示词"
-log:
-  level: "debug"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-
-	if cfg.Bot.SelfID != 123 {
-		t.Fatalf("expected self_id to be migrated to bot, got %d", cfg.Bot.SelfID)
-	}
-	if cfg.Bot.SystemPrompt != "旧的自定义提示词" {
-		t.Fatalf("expected system_prompt to be migrated to bot, got %q", cfg.Bot.SystemPrompt)
-	}
-	if cfg.LLM.Model != "my-model" || cfg.LLM.Temperature != 0.5 {
-		t.Fatalf("expected llm values preserved, got %+v", cfg.LLM)
-	}
-	if cfg.Filter.Mode != "allow" || cfg.Filter.Enabled || len(cfg.Filter.UserIDs) != 0 {
-		t.Fatalf("expected filter defaults to be filled, got %+v", cfg.Filter)
-	}
-	if !cfg.Bot.MentionReply || cfg.Memory.ShortTermSize != 20 || cfg.Store.Driver != "sqlite" {
-		t.Fatalf("expected new feature defaults to be filled, bot=%+v memory=%+v store=%+v", cfg.Bot, cfg.Memory, cfg.Store)
-	}
-}
-
-func TestLoadCurrentVersionDoesNotRewrite(t *testing.T) {
-	current := `version: 12
-llm_config_file: ""
-bot:
-  self_id: 123
-  name: "小明"
-  nicknames:
-    - "小明"
-  personality: "安静"
-  speaking_style: "简短"
-  background: "普通网友"
-  interests:
-    - "读书"
-  mention_reply: true
-  keywords:
-    - "测试"
-  random_probability: 0.1
-  interest_reply: true
-  cooldown_seconds: 30
-  group_rules:
-    - "不刷屏"
-  forbidden:
-    - "不违法"
-  system_prompt: "自定义完整提示词"
-filter:
-  enabled: true
-  mode: "allow"
-  group_ids:
-    - 111
-    - 222
-  user_ids:
-    - 333
-memory:
-  short_term_size: 50
-  long_term_enabled: true
 store:
   driver: "sqlite"
   dsn: "data/test.db"
-vlm:
-  base_url: "https://vlm.example.com/v1"
-  api_key: "vlm-key"
-  model: "vlm-model"
-  timeout_seconds: 20
-  prompt: "test prompt"
-meme:
-  directory: "data/test-memes"
-  steal_probability: 0.5
-attention:
-  enabled: true
-  max_score: 80
-  decay_per_minute: 3
-  boost_at_bot: 15
-  boost_mention: 8
-  boost_interest: 12
-  boost_bot_replied: 6
-  trip_hold_seconds: 120
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-    access_token: ""
-llm:
-  base_url: "https://example.com/v1"
-  api_key: "key"
-  model: "my-model"
-  temperature: 0.5
-  max_tokens: 100
-  timeout_seconds: 10
-  cache_prefix: true
-  cache_max_tokens: 2048
-  log_cache: true
-log:
-  level: "debug"
-`
-	path := writeTempConfig(t, current)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.LLM.Model != "my-model" || cfg.LLM.Temperature != 0.5 {
-		t.Fatalf("current config values not preserved: %+v", cfg.LLM)
-	}
-	if cfg.Bot.SelfID != 123 || cfg.Bot.SystemPrompt != "自定义完整提示词" {
-		t.Fatalf("current bot config not preserved: %+v", cfg.Bot)
-	}
-	if !cfg.Filter.Enabled || cfg.Filter.Mode != "allow" || len(cfg.Filter.GroupIDs) != 2 || len(cfg.Filter.UserIDs) != 1 {
-		t.Fatalf("current filter config not preserved: %+v", cfg.Filter)
-	}
-	if !cfg.Bot.MentionReply || cfg.Bot.RandomProbability != 0.1 || cfg.Bot.CooldownSeconds != 30 {
-		t.Fatalf("current trigger config not preserved: %+v", cfg.Bot)
-	}
-	if cfg.Memory.ShortTermSize != 50 || !cfg.Memory.LongTermEnabled {
-		t.Fatalf("current memory config not preserved: %+v", cfg.Memory)
-	}
-	if cfg.Store.Driver != "sqlite" || cfg.Store.DSN != "data/test.db" {
-		t.Fatalf("current store config not preserved: %+v", cfg.Store)
-	}
-	if cfg.VLM.Model != "vlm-model" || cfg.VLM.Prompt != "test prompt" {
-		t.Fatalf("current vlm config not preserved: %+v", cfg.VLM)
-	}
-	if cfg.Meme.Directory != "data/test-memes" || cfg.Meme.StealProbability != 0.5 {
-		t.Fatalf("current meme config not preserved: %+v", cfg.Meme)
-	}
-	if !cfg.Attention.Enabled || cfg.Attention.MaxScore != 80 || cfg.Attention.BoostAtBot != 15 || cfg.Attention.TripHoldSeconds != 120 {
-		t.Fatalf("current attention config not preserved: %+v", cfg.Attention)
-	}
-	if !cfg.LLM.CachePrefix || cfg.LLM.CacheMaxTokens != 2048 || !cfg.LLM.LogCache {
-		t.Fatalf("current llm cache config not preserved: %+v", cfg.LLM)
-	}
-
-	if _, err := os.Stat(path + ".bak"); !os.IsNotExist(err) {
-		t.Fatalf("current version should not create backup, stat err: %v", err)
-	}
-}
-
-func TestLoadPreservesExplicitZeroTemperature(t *testing.T) {
-	content := `version: 12
-bot:
-  self_id: 0
-  name: "测试"
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-llm:
-  base_url: "https://example.com/v1"
-  model: "my-model"
-  temperature: 0
-  max_tokens: 200
-  timeout_seconds: 10
-log:
-  level: "info"
-`
-	path := writeTempConfig(t, content)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.LLM.Temperature != 0 {
-		t.Fatalf("expected explicit temperature 0 to be preserved, got %v", cfg.LLM.Temperature)
-	}
-	if cfg.LLM.MaxTokens != 200 {
-		t.Fatalf("expected max_tokens 200, got %d", cfg.LLM.MaxTokens)
-	}
-}
-
-func TestLoadMigratesV3ToCurrent(t *testing.T) {
-	old := `version: 3
-bot:
-  self_id: 123
-  name: "小明"
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-llm:
-  base_url: "https://example.com/v1"
-  model: "my-model"
-log:
-  level: "debug"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.Filter.Enabled {
-		t.Fatal("expected filter to default to disabled")
-	}
-	if cfg.Filter.Mode != "allow" || len(cfg.Filter.UserIDs) != 0 {
-		t.Fatalf("expected filter defaults to be filled, got %+v", cfg.Filter)
-	}
-	if !cfg.Bot.MentionReply || cfg.Memory.ShortTermSize != 20 || cfg.Store.Driver != "sqlite" {
-		t.Fatalf("expected new feature defaults, bot=%+v memory=%+v store=%+v", cfg.Bot, cfg.Memory, cfg.Store)
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
-	}
-	if !strings.Contains(string(data), "filter:") {
-		t.Fatalf("migrated config should contain filter section\n%s", data)
-	}
-}
-
-func TestLoadMigratesV4ToCurrent(t *testing.T) {
-	old := `version: 4
-filter:
-  enabled: true
-  mode: "allow"
-  group_ids:
-    - 111
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if len(cfg.Filter.UserIDs) != 0 {
-		t.Fatalf("expected user_ids to default to empty, got %v", cfg.Filter.UserIDs)
-	}
-	if !cfg.Bot.MentionReply || cfg.Memory.ShortTermSize != 20 || cfg.Store.Driver != "sqlite" {
-		t.Fatalf("expected new feature defaults, bot=%+v memory=%+v store=%+v", cfg.Bot, cfg.Memory, cfg.Store)
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
-	}
-	if !strings.Contains(string(data), "user_ids:") {
-		t.Fatalf("migrated config should contain user_ids\n%s", data)
-	}
-}
-
-func TestMigratedConfigUsesPresetOrder(t *testing.T) {
-	old := `log:
-  level: "debug"
-qq:
-  onebot:
-    access_token: ""
-    ws_url: "ws://127.0.0.1:6700"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	_ = cfg
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
-	}
-
-	content := string(data)
-	order := []string{"version:", "bot:", "filter:", "memory:", "store:", "vlm:", "meme:", "attention:", "qq:", "llm:", "log:"}
-	last := -1
-	for _, key := range order {
-		idx := strings.Index(content, key)
-		if idx < 0 {
-			t.Fatalf("migrated config missing %q\n%s", key, content)
-		}
-		if idx < last {
-			t.Fatalf("migrated config order wrong for %q\n%s", key, content)
-		}
-		last = idx
-	}
-}
-
-func TestCurrentNonCanonicalConfigIsRewritten(t *testing.T) {
-	content := `version: 12
-log:
-  level: "debug"
-meme:
-  directory: "data/memes"
-  steal_probability: 0.8
-attention:
-  enabled: true
-  max_score: 100
-  decay_per_minute: 5
-  boost_at_bot: 20
-  boost_mention: 10
-  boost_interest: 15
-  boost_bot_replied: 10
-store:
-  driver: "sqlite"
-  dsn: "data/bot.db"
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-llm:
-  base_url: "https://example.com/v1"
-vlm:
-  base_url: "https://example.com/v1"
-  api_key: ""
-  model: "vlm-model"
-  timeout_seconds: 30
-  prompt: "test"
-filter:
-  enabled: false
-  mode: "allow"
-  group_ids: []
-  user_ids: []
-bot:
-  self_id: 0
-  name: "小智"
-  mention_reply: true
-  keywords: []
-  random_probability: 0.05
-  interest_reply: true
-  cooldown_seconds: 60
-memory:
-  short_term_size: 20
-  long_term_enabled: true
-`
-	path := writeTempConfig(t, content)
-
-	if _, err := config.Load(path); err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read normalized config: %v", err)
-	}
-	content = string(data)
-
-	order := []string{"version:", "bot:", "filter:", "memory:", "store:", "vlm:", "meme:", "attention:", "qq:", "llm:", "log:"}
-	last := -1
-	for _, key := range order {
-		idx := strings.Index(content, key)
-		if idx < 0 {
-			t.Fatalf("normalized config missing %q\n%s", key, content)
-		}
-		if idx < last {
-			t.Fatalf("normalized config order wrong for %q\n%s", key, content)
-		}
-		last = idx
-	}
-
-	if _, err := os.Stat(path + ".bak"); err != nil {
-		t.Fatalf("expected backup file to exist: %v", err)
-	}
-}
-
-func TestLoadMigratesV6ToCurrent(t *testing.T) {
-	old := `version: 6
-bot:
-  self_id: 123
-  name: "小明"
-filter:
-  enabled: true
-  mode: "allow"
-  group_ids:
-    - 111
-trigger:
-  enabled: false
-  mention_reply: true
-  keywords:
-    - "测试"
-  random_probability: 0.2
-  interest_reply: true
-  cooldown_seconds: 30
-memory:
-  short_term_size: 20
-  long_term_enabled: true
-store:
-  driver: "sqlite"
-  dsn: "data/bot.db"
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-llm:
-  base_url: "https://example.com/v1"
-  model: "my-model"
-log:
-  level: "debug"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if !cfg.Bot.MentionReply || cfg.Bot.RandomProbability != 0.2 || cfg.Bot.CooldownSeconds != 30 {
-		t.Fatalf("trigger fields should be merged into bot, got %+v", cfg.Bot)
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
-	}
-	if strings.Contains(string(data), "\ntrigger:") {
-		t.Fatalf("migrated config should not contain trigger section\n%s", data)
-	}
-}
-
-func TestLoadMigratesV8ToCurrent(t *testing.T) {
-	old := `version: 8
-vlm:
-  enabled: true
-  base_url: "https://example.com/v1"
-  model: "vlm-model"
-meme:
-  enabled: true
-  directory: "data/memes"
-  steal_probability: 0.8
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
-`
-	path := writeTempConfig(t, old)
-
-	cfg, err := config.Load(path)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	_ = cfg
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read migrated config: %v", err)
-	}
-	if strings.Contains(string(data), "vlm:\n  enabled") || strings.Contains(string(data), "meme:\n  enabled") {
-		t.Fatalf("migrated config should not contain vlm/meme enabled\n%s", data)
-	}
-	if !strings.Contains(string(data), "version: 12") {
-		t.Fatalf("migrated config should contain version: 12\n%s", data)
-	}
-}
-
-func TestLoadSeparateProviderFile(t *testing.T) {
-	dir, err := os.MkdirTemp(".", ".config-provider-test-")
-	if err != nil {
-		t.Fatalf("create temp dir: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-
-	llmPath := filepath.Join(dir, "llm.yaml")
-	if err := os.WriteFile(llmPath, []byte(`providers:
-  qwen:
-    base_url: "https://custom.example.com/v1"
+queue:
+  workers: 2
+  buffer: 16
+plugins:
+  persona.default:
+    name: "测试人格"
+    speaking_style: "短句"
+`)
+	writeFile(t, filepath.Join(dir, "providers.yaml"), `providers:
+  test:
+    base_url: "https://api.example.com/v1"
     api_key: "provider-key"
     models:
-      - name: "qwen-plus"
+      - name: "chat-model"
         kind: "llm"
-      - name: "qwen-vl-plus"
+      - name: "vision-model"
         kind: "vlm"
 llm:
-  provider: "qwen"
-  model: "qwen-plus"
+  provider: "test"
+  model: "chat-model"
+  temperature: 0.5
+  max_tokens: 200
+  timeout_seconds: 10
+  log_cache: true
 vlm:
-  provider: "qwen"
-  model: "qwen-vl-plus"
-`), 0o644); err != nil {
-		t.Fatalf("write llm config: %v", err)
-	}
-
-	mainPath := filepath.Join(dir, "config.yaml")
-	mainContent := fmt.Sprintf("version: 12\nllm_config_file: %q\nqq:\n  onebot:\n    ws_url: \"ws://127.0.0.1:6700\"\n", filepath.ToSlash(llmPath))
-	if err := os.WriteFile(mainPath, []byte(mainContent), 0o644); err != nil {
-		t.Fatalf("write main config: %v", err)
-	}
-
-	cfg, err := config.Load(mainPath)
-	if err != nil {
-		t.Fatalf("Load returned error: %v", err)
-	}
-	if cfg.LLM.Provider != "qwen" || cfg.LLM.BaseURL != "https://custom.example.com/v1" || cfg.LLM.APIKey != "provider-key" || cfg.LLM.Model != "qwen-plus" {
-		t.Fatalf("llm provider config not applied: %+v", cfg.LLM)
-	}
-	if cfg.VLM.Provider != "qwen" || cfg.VLM.BaseURL != "https://custom.example.com/v1" || cfg.VLM.APIKey != "provider-key" || cfg.VLM.Model != "qwen-vl-plus" {
-		t.Fatalf("vlm provider config not applied: %+v", cfg.VLM)
-	}
-}
-
-func TestLoadRejectsNewerVersion(t *testing.T) {
-	path := writeTempConfig(t, `version: 999
-qq:
-  onebot:
-    ws_url: "ws://127.0.0.1:6700"
+  provider: "test"
+  model: "vision-model"
+  timeout_seconds: 20
+  prompt: "describe"
 `)
-
-	_, err := config.Load(path)
-	if err == nil {
-		t.Fatal("expected error for newer config version")
-	}
-	if !strings.Contains(err.Error(), "newer") {
-		t.Fatalf("expected newer version error, got: %v", err)
-	}
+	writeFile(t, filepath.Join(dir, "plugins", "example.echo.yaml"), "prefix: \"echo: \"\ncount: 3\n")
+	return dir
 }
 
-func TestLoadAllowsLocalOnlyWithoutOneBot(t *testing.T) {
-	content := `version: 12
-llm_config_file: ""
-llm:
-  base_url: "https://example.com/v1"
-  model: "my-model"
-`
-	path := writeTempConfig(t, content)
+func TestLoadNewConfigAndDefaults(t *testing.T) {
+	dir := newConfigDir(t)
+	path := filepath.Join(dir, "core.yaml")
 	cfg, err := config.Load(path)
 	if err != nil {
-		t.Fatalf("Load local config: %v", err)
+		t.Fatalf("Load: %v", err)
 	}
-	if cfg.QQ.OneBot.WSURL != "ws://127.0.0.1:6700" {
-		t.Fatalf("onebot default ws_url should still apply, got %q", cfg.QQ.OneBot.WSURL)
+	if cfg.Version != 1 || cfg.Log.Level != "debug" || cfg.Queue.Workers != 2 || cfg.Queue.Buffer != 16 {
+		t.Fatalf("unexpected core config: %+v", cfg)
 	}
-	if cfg.LLM.Model != "my-model" {
-		t.Fatalf("llm model lost: %+v", cfg.LLM)
+	if cfg.LLM.Provider != "test" || cfg.LLM.BaseURL != "https://api.example.com/v1" || cfg.LLM.APIKey != "provider-key" || cfg.LLM.Model != "chat-model" {
+		t.Fatalf("unexpected llm: %+v", cfg.LLM)
+	}
+	if cfg.VLM.Provider != "test" || cfg.VLM.BaseURL != "https://api.example.com/v1" || cfg.VLM.APIKey != "provider-key" || cfg.VLM.Model != "vision-model" {
+		t.Fatalf("unexpected vlm: %+v", cfg.VLM)
+	}
+
+	var persona struct {
+		Name          string `json:"name"`
+		SpeakingStyle string `json:"speaking_style"`
+		Personality   string `json:"personality"`
+	}
+	found, err := cfg.Plugin("persona.default", &persona)
+	if err != nil || !found {
+		t.Fatalf("Plugin persona.default: found=%v err=%v", found, err)
+	}
+	if persona.Name != "测试人格" || persona.SpeakingStyle != "短句" {
+		t.Fatalf("unexpected persona: %+v", persona)
+	}
+
+	var echo struct {
+		Prefix string `json:"prefix"`
+		Count  int    `json:"count"`
+	}
+	found, err = cfg.Plugin("example.echo", &echo)
+	if err != nil || !found {
+		t.Fatalf("Plugin example.echo: found=%v err=%v", found, err)
+	}
+	if echo.Prefix != "echo: " || echo.Count != 3 {
+		t.Fatalf("unexpected external plugin config: %+v", echo)
+	}
+
+	var missing struct{}
+	found, err = cfg.Plugin("unknown.plugin", &missing)
+	if err != nil || found {
+		t.Fatalf("unknown plugin should not be found: found=%v err=%v", found, err)
+	}
+}
+
+func TestLoadDoesNotWriteFiles(t *testing.T) {
+	dir := newConfigDir(t)
+	corePath := filepath.Join(dir, "core.yaml")
+	providersPath := filepath.Join(dir, "providers.yaml")
+	beforeCore, _ := os.ReadFile(corePath)
+	beforeProviders, _ := os.ReadFile(providersPath)
+
+	if _, err := config.Load(corePath); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	afterCore, _ := os.ReadFile(corePath)
+	afterProviders, _ := os.ReadFile(providersPath)
+	if string(beforeCore) != string(afterCore) || string(beforeProviders) != string(afterProviders) {
+		t.Fatal("Load must not rewrite config files")
+	}
+	if _, err := os.Stat(corePath + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("Load must not create .bak: %v", err)
+	}
+}
+
+func TestLoadRejectsOldV12Config(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	writeFile(t, path, `version: 12
+llm_config_file: "llm.local.yaml"
+bot:
+  name: "旧配置"
+`)
+	_, err := config.Load(path)
+	if err == nil {
+		t.Fatal("expected old v12 config to be rejected")
+	}
+	if !strings.Contains(err.Error(), "version 12") {
+		t.Fatalf("expected version 12 error, got %v", err)
+	}
+}
+
+func TestLoadRejectsUnknownTopLevelField(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "core.yaml")
+	writeFile(t, path, `version: 1
+bot:
+  name: "旧字段"
+`)
+	_, err := config.Load(path)
+	if err == nil || !strings.Contains(err.Error(), "unknown top-level field") {
+		t.Fatalf("expected unknown field error, got %v", err)
+	}
+}
+
+func TestLoadRejectsUnknownProviderAndModelMismatch(t *testing.T) {
+	dir := newConfigDir(t)
+	providersPath := filepath.Join(dir, "providers.yaml")
+	writeFile(t, providersPath, `providers:
+  test:
+    base_url: "https://api.example.com/v1"
+    models:
+      - name: "chat-model"
+        kind: "llm"
+llm:
+  provider: "missing"
+  model: "chat-model"
+`)
+	if _, err := config.Load(filepath.Join(dir, "core.yaml")); err == nil || !strings.Contains(err.Error(), "not defined in providers") {
+		t.Fatalf("expected unknown provider error, got %v", err)
+	}
+
+	writeFile(t, providersPath, `providers:
+  test:
+    base_url: "https://api.example.com/v1"
+    models:
+      - name: "chat-model"
+        kind: "llm"
+llm:
+  provider: "test"
+  model: "other-model"
+`)
+	if _, err := config.Load(filepath.Join(dir, "core.yaml")); err == nil || !strings.Contains(err.Error(), "does not list llm model") {
+		t.Fatalf("expected model mismatch error, got %v", err)
+	}
+
+	writeFile(t, providersPath, `providers:
+  test:
+    base_url: "https://api.example.com/v1"
+    models:
+      - name: "vision-model"
+        kind: "vlm"
+llm:
+  provider: "test"
+  model: "vision-model"
+`)
+	if _, err := config.Load(filepath.Join(dir, "core.yaml")); err == nil || !strings.Contains(err.Error(), "does not list llm model") {
+		t.Fatalf("expected kind mismatch error, got %v", err)
+	}
+}
+
+func TestLoadRejectsNonMappingPluginConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "core.yaml")
+	writeFile(t, path, `version: 1
+providers_file: ""
+plugins_dir: ""
+plugins:
+  persona.default: "not-a-mapping"
+`)
+	if _, err := config.Load(path); err == nil || !strings.Contains(err.Error(), "must be a mapping") {
+		t.Fatalf("expected mapping error, got %v", err)
+	}
+
+	path2 := filepath.Join(dir, "core2.yaml")
+	writeFile(t, path2, `version: 1
+providers_file: ""
+plugins_dir: "plugins"
+`)
+	writeFile(t, filepath.Join(dir, "plugins", "bad.yaml"), "- a\n- b\n")
+	if _, err := config.Load(path2); err == nil || !strings.Contains(err.Error(), "must be a mapping") {
+		t.Fatalf("expected external mapping error, got %v", err)
+	}
+}
+
+func TestLoadAllowsDisabledVLM(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "core.yaml")
+	writeFile(t, path, `version: 1
+providers_file: "providers.yaml"
+`)
+	writeFile(t, filepath.Join(dir, "providers.yaml"), `providers:
+  deepseek:
+    base_url: "https://api.deepseek.com/v1"
+    api_key: ""
+    models:
+      - name: "deepseek-chat"
+        kind: "llm"
+llm:
+  provider: "deepseek"
+  model: "deepseek-chat"
+`)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.VLM.Provider != "" || cfg.VLM.Model != "" || cfg.VLM.BaseURL != "" {
+		t.Fatalf("vlm should be disabled when omitted, got %+v", cfg.VLM)
+	}
+}
+
+func TestDefaultConfigIsValid(t *testing.T) {
+	cfg := config.Default()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Default should validate: %v", err)
+	}
+	if cfg.LLM.Provider != "deepseek" || cfg.LLM.BaseURL != "https://api.deepseek.com/v1" || cfg.LLM.Model != "deepseek-chat" {
+		t.Fatalf("unexpected default llm: %+v", cfg.LLM)
+	}
+}
+
+func TestRedactedHidesSecrets(t *testing.T) {
+	dir := newConfigDir(t)
+	writeFile(t, filepath.Join(dir, "plugins", "example.secret.yaml"), `api_key: "plugin-key"
+access_token: "plugin-token"
+nested:
+  token: "nested-token"
+  keep: "visible"
+`)
+	cfg, err := config.Load(filepath.Join(dir, "core.yaml"))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	redacted := cfg.Redacted()
+	if redacted.LLM.APIKey != "***" || redacted.VLM.APIKey != "***" {
+		t.Fatalf("llm/vlm keys not redacted: %+v %+v", redacted.LLM, redacted.VLM)
+	}
+	if redacted.Providers["test"].APIKey != "***" {
+		t.Fatalf("provider key not redacted: %+v", redacted.Providers["test"])
+	}
+	if cfg.LLM.APIKey != "provider-key" || cfg.Providers["test"].APIKey != "provider-key" {
+		t.Fatal("Redacted must not mutate original config")
+	}
+	var secret struct {
+		APIKey      string `json:"api_key"`
+		AccessToken string `json:"access_token"`
+		Nested      struct {
+			Token string `json:"token"`
+			Keep  string `json:"keep"`
+		} `json:"nested"`
+	}
+	if found, err := redacted.Plugin("example.secret", &secret); err != nil || !found {
+		t.Fatalf("Plugin secret: found=%v err=%v", found, err)
+	}
+	if secret.APIKey != "***" || secret.AccessToken != "***" || secret.Nested.Token != "***" || secret.Nested.Keep != "visible" {
+		t.Fatalf("plugin secret not redacted: %+v", secret)
 	}
 }

@@ -13,19 +13,20 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"icarosu/internal/sdk"
 )
 
 // Config 是 OpenAI 兼容 API 客户端的配置。
 type Config struct {
-	BaseURL        string
-	APIKey         string
-	Model          string
-	Temperature    float64
-	MaxTokens      int
-	Timeout        time.Duration
-	CachePrefix    bool
-	CacheMaxTokens int
-	LogCache       bool
+	Provider    string
+	BaseURL     string
+	APIKey      string
+	Model       string
+	Temperature float64
+	MaxTokens   int
+	Timeout     time.Duration
+	LogCache    bool
 }
 
 // Tool 是可供模型调用的工具定义。
@@ -114,6 +115,11 @@ type Client struct {
 	requests atomic.Int64
 	tokens   atomic.Int64
 	errors   atomic.Int64
+	lastMS   atomic.Int64
+
+	stateMu   sync.RWMutex
+	lastError string
+	lastAt    time.Time
 }
 
 // Stats 是 LLM 客户端的累计统计。
@@ -130,6 +136,51 @@ func (c *Client) Stats() Stats {
 		Tokens:   c.tokens.Load(),
 		Errors:   c.errors.Load(),
 	}
+}
+
+// Report 实现 sdk.Reporter，暴露 LLM 客户端运行状态（不包含密钥）。
+func (c *Client) Report(ctx context.Context) sdk.ModuleReport {
+	cfg := c.configSnapshot()
+	c.stateMu.RLock()
+	lastErr := c.lastError
+	lastAt := c.lastAt
+	c.stateMu.RUnlock()
+	report := sdk.ModuleReport{
+		ID:     "service.llm",
+		Name:   "llm",
+		Kind:   "service",
+		Status: "running",
+		Health: sdk.Healthy(),
+		Counters: map[string]int64{
+			"requests_total": c.requests.Load(),
+			"tokens_total":   c.tokens.Load(),
+			"errors_total":   c.errors.Load(),
+		},
+		Details: map[string]any{
+			"provider":        cfg.Provider,
+			"model":           cfg.Model,
+			"base_url":        cfg.BaseURL,
+			"last_latency_ms": c.lastMS.Load(),
+		},
+	}
+	if !lastAt.IsZero() {
+		report.LastActivity = &lastAt
+	}
+	if lastErr != "" {
+		report.LastError = lastErr
+	}
+	return report
+}
+
+func (c *Client) recordError(err error) {
+	if err == nil {
+		return
+	}
+	now := time.Now()
+	c.stateMu.Lock()
+	c.lastError = err.Error()
+	c.lastAt = now
+	c.stateMu.Unlock()
 }
 
 func NewClient(cfg Config, logger *slog.Logger) *Client {
@@ -183,7 +234,7 @@ func (c *Client) completeWithRetry(ctx context.Context, messages []Message, tool
 			break
 		}
 		wait := time.Duration(attempt+1) * 500 * time.Millisecond
-		c.logger.Warn("llm request failed, retrying", "attempt", attempt+1, "error", err, "wait", wait.String())
+		c.logger.Warn("llm request failed, retrying", "module", "llm", "attempt", attempt+1, "error", err, "wait", wait.String())
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -212,10 +263,15 @@ func shouldRetryLLM(err error) bool {
 
 // Complete 发送一次请求，返回包含思考过程、文本和工具调用的完整响应。
 func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool) (resp *Response, err error) {
+	started := time.Now()
 	c.requests.Add(1)
 	defer func() {
+		ms := time.Since(started).Milliseconds()
+		c.lastMS.Store(ms)
 		if err != nil {
 			c.errors.Add(1)
+			c.recordError(err)
+			c.logger.Warn("llm request failed", "module", "llm", "model", c.configSnapshot().Model, "duration_ms", ms, "error", err)
 		}
 	}()
 
@@ -257,7 +313,7 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		req.Header.Set("Authorization", "Bearer "+cfg.APIKey)
 	}
 
-	c.logger.Debug("llm request", "model", cfg.Model, "messages", len(messages), "tools", len(tools))
+	c.logger.Debug("llm request", "module", "llm", "model", cfg.Model, "messages", len(messages), "tools", len(tools))
 
 	httpResp, err := c.http.Do(req)
 	if err != nil {
@@ -290,6 +346,10 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 	if result.Usage != nil {
 		c.tokens.Add(int64(result.Usage.TotalTokens))
 	}
+	c.stateMu.Lock()
+	c.lastAt = time.Now()
+	c.stateMu.Unlock()
+	c.logger.Info("llm response", "module", "llm", "model", cfg.Model, "duration_ms", time.Since(started).Milliseconds(), "prompt_tokens", usagePrompt(result.Usage), "completion_tokens", usageCompletion(result.Usage), "total_tokens", usageTotal(result.Usage), "tool_calls", len(msg.ToolCalls))
 
 	if cfg.LogCache && result.Usage != nil {
 		hit := result.Usage.PromptCacheHitTokens
@@ -299,7 +359,7 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 			if total := hit + miss; total > 0 {
 				ratio = float64(hit) / float64(total) * 100
 			}
-			c.logger.Info("llm cache",
+			c.logger.Info("llm cache", "module", "llm",
 				"hit_tokens", hit,
 				"miss_tokens", miss,
 				"hit_ratio", fmt.Sprintf("%.1f%%", ratio),
@@ -315,6 +375,27 @@ func (c *Client) Complete(ctx context.Context, messages []Message, tools []Tool)
 		Reasoning: extractReasoning(msg),
 		ToolCalls: msg.ToolCalls,
 	}, nil
+}
+
+func usagePrompt(u *usage) int {
+	if u == nil {
+		return 0
+	}
+	return u.PromptTokens
+}
+
+func usageCompletion(u *usage) int {
+	if u == nil {
+		return 0
+	}
+	return u.CompletionTokens
+}
+
+func usageTotal(u *usage) int {
+	if u == nil {
+		return 0
+	}
+	return u.TotalTokens
 }
 
 func extractReasoning(msg responseMessage) string {

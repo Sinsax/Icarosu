@@ -3,9 +3,11 @@ package filter
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -17,16 +19,36 @@ type Config struct {
 }
 
 type Plugin struct {
-	cfg Config
+	cfg     Config
+	logger  *slog.Logger
+	tracker *observe.Tracker
 }
 
-func New() sdk.Plugin                     { return &Plugin{} }
-func NewWithConfig(cfg Config) sdk.Plugin { return &Plugin{cfg: cfg} }
+// DefaultConfig 返回 governance.filter 的默认配置。
+func DefaultConfig() Config {
+	return Config{Enabled: false, Mode: "allow", GroupIDs: []int64{}, UserIDs: []int64{}}
+}
+
+func New() sdk.Plugin { return NewWithConfig(DefaultConfig()) }
+
+func NewWithConfig(cfg Config, loggers ...*slog.Logger) sdk.Plugin {
+	logger := slog.Default()
+	if len(loggers) > 0 && loggers[0] != nil {
+		logger = loggers[0]
+	}
+	logger = logger.With("module", "plugin", "plugin_id", "governance.filter")
+	tracker := observe.New("governance.filter", "plugin")
+	tracker.SetDetails(map[string]any{"enabled": cfg.Enabled, "mode": cfg.Mode})
+	return &Plugin{cfg: cfg, logger: logger, tracker: tracker}
+}
 
 func (p *Plugin) ID() string { return "governance.filter" }
 
 func (p *Plugin) Check(ctx context.Context, turn *sdk.Turn) error {
+	p.tracker.Inc("checked", 1)
+	p.tracker.Touch()
 	if !p.cfg.Enabled {
+		p.tracker.Inc("allowed", 1)
 		return nil
 	}
 	ev := turn.Event
@@ -41,10 +63,16 @@ func (p *Plugin) Check(ctx context.Context, turn *sdk.Turn) error {
 		return nil
 	}
 	if !allowed {
+		p.tracker.Inc("blocked", 1)
+		p.logger.Info("filter blocked event", "conversation_id", string(ev.Conversation.ID), "mode", p.cfg.Mode)
 		return fmt.Errorf("filtered by %s mode", p.cfg.Mode)
 	}
+	p.tracker.Inc("allowed", 1)
 	return nil
 }
+
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport { return p.tracker.Report() }
 
 func (p *Plugin) allowed(id int64, ids []int64) bool {
 	contains := false
@@ -75,3 +103,4 @@ func nativeID(c sdk.Conversation) int64 {
 
 var _ sdk.Plugin = (*Plugin)(nil)
 var _ sdk.Policy = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)

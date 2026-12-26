@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 )
 
@@ -20,13 +21,18 @@ var timeNowSchema []byte
 
 // Plugin 是最小示例插件：只暴露一个纯函数工具。
 type Plugin struct {
-	clock sdk.Clock
+	clock   sdk.Clock
+	tracker *observe.Tracker
 }
 
 // New 创建时间插件。
-func New() sdk.Plugin { return &Plugin{} }
+func New() sdk.Plugin { return NewWithClock(nil) }
 
-func NewWithClock(clock sdk.Clock) sdk.Plugin { return &Plugin{clock: clock} }
+func NewWithClock(clock sdk.Clock) sdk.Plugin {
+	tracker := observe.New("tool.time", "plugin")
+	tracker.SetDetail("tools", 1)
+	return &Plugin{clock: clock, tracker: tracker}
+}
 
 func (p *Plugin) ID() string { return "tool.time" }
 
@@ -38,6 +44,8 @@ func (p *Plugin) Tools() []sdk.Tool {
 		Schema:  json.RawMessage(timeNowSchema),
 		Manual:  timeNowManual,
 		Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+			p.tracker.Inc("calls", 1)
+			p.tracker.Touch()
 			now := time.Now()
 			if p.clock != nil {
 				now = p.clock.Now()
@@ -47,7 +55,11 @@ func (p *Plugin) Tools() []sdk.Tool {
 	}}
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport { return p.tracker.Report() }
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.ToolProvider = (*Plugin)(nil)
 
 // Manual 返回插件手册，供测试/文档使用。

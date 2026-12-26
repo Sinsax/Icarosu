@@ -1,11 +1,10 @@
-// Package config 提供配置类型、加载、迁移与默认值。
+// Package config 提供 core/providers/plugins 分离的新版配置加载与校验。
 //
 // 文件组织：
-//   - types.go         配置结构体与顺序定义
-//   - defaults.go      Default() 默认配置
-//   - default_nodes.go 迁移/规范化使用的默认 YAML 节点
-//   - provider.go      LLM/VLM provider 预设与独立配置文件解析
-//   - load.go          配置加载、默认值补充、版本读取
-//   - migrate.go       旧版本配置迁移与 YAML 节点操作
-//   - canonical.go     配置顺序规范化
+//   - types.go    配置结构体
+//   - defaults.go Default() 默认配置
+//   - load.go     配置加载与严格解析
+//   - providers.go Provider 解析与 LLM/VLM 选择
+//   - plugins.go  内置/第三方插件配置读取
+//   - redact.go   敏感字段脱敏
 package config

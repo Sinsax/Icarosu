@@ -14,18 +14,18 @@ const (
 
 // Decision 是 Decider 对一条事件的决策。
 type Decision struct {
-	Kind       DecisionKind
-	Reason     string
-	Confidence float64
-	Defer      *Deferral
+	Kind       DecisionKind `json:"kind"`
+	Reason     string       `json:"reason,omitempty"`
+	Confidence float64      `json:"confidence,omitempty"`
+	Defer      *Deferral    `json:"defer,omitempty"`
 }
 
 // Deferral 描述“稍后再看”的约束。
 type Deferral struct {
-	After       time.Duration
-	Reason      string
-	CancelKey   string
-	MaxAttempts int
+	After       time.Duration `json:"after"`
+	Reason      string        `json:"reason,omitempty"`
+	CancelKey   string        `json:"cancel_key,omitempty"`
+	MaxAttempts int           `json:"max_attempts,omitempty"`
 }
 
 // TurnResult 是一个回合的结果。

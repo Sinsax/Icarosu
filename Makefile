@@ -1,4 +1,4 @@
-.PHONY: build test vet fmt run run-onebot docker-up
+.PHONY: build test vet fmt run run-serve docker-up
 
 build:
 	go build ./...
@@ -13,10 +13,10 @@ fmt:
 	gofmt -w $$(find . -name '*.go' -not -path './.go/*' -not -path './MaiBot/*')
 
 run:
-	go run ./cmd/icarosu -config configs/config.yaml
+	go run ./cmd/icarosu chat --config configs/core.yaml
 
-run-onebot:
-	go run ./cmd/icarosu -config configs/config.yaml -onebot
+run-serve:
+	go run ./cmd/icarosu serve --config configs/core.yaml
 
 docker-up:
 	docker compose up --build

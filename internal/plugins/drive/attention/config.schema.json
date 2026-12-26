@@ -1,7 +1,7 @@
 {
   "type": "object",
   "properties": {
-    "keywords": {"type": "array", "items": {"type": "string"}},
+    "keywords": {"type": "array", "items": {"type": "string"}, "default": ["伊卡洛斯", "icarosu"]},
     "random_probability": {"type": "number", "default": 0.02}
   },
   "additionalProperties": true

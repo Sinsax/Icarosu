@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/plugins/reflection/internal/async"
 	"icarosu/internal/sdk"
 )
@@ -20,6 +21,7 @@ type Plugin struct {
 	mu        sync.Mutex
 	llm       sdk.LLM
 	logger    *slog.Logger
+	tracker   *observe.Tracker
 	cfg       Config
 	history   map[sdk.ConversationID][]string
 	summaries map[sdk.ConversationID]string
@@ -29,12 +31,18 @@ type Plugin struct {
 	wg        async.Group
 }
 
-func New() sdk.Plugin { return NewWithConfig(Config{Threshold: 50, MaxHistory: 100}, nil, nil) }
+// DefaultConfig 返回 reflection.summarizer 的默认配置。
+func DefaultConfig() Config {
+	return Config{Threshold: 50, MaxHistory: 100}
+}
+
+func New() sdk.Plugin { return NewWithConfig(DefaultConfig(), nil, nil) }
 
 func NewWithConfig(cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "reflection.summarizer")
 	if cfg.Threshold <= 0 {
 		cfg.Threshold = 50
 	}
@@ -44,6 +52,7 @@ func NewWithConfig(cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Plugin {
 	p := &Plugin{
 		llm:       llm,
 		logger:    logger,
+		tracker:   observe.New("reflection.summarizer", "plugin"),
 		cfg:       cfg,
 		history:   make(map[sdk.ConversationID][]string),
 		summaries: make(map[sdk.ConversationID]string),
@@ -74,6 +83,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 	if text == "" {
 		return
 	}
+	p.tracker.Inc("observed", 1)
+	p.tracker.Touch()
 	p.mu.Lock()
 	list := append(p.history[ev.Conversation.ID], text)
 	if len(list) > p.cfg.MaxHistory {
@@ -94,6 +105,7 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 		p.mu.Unlock()
 		return
 	}
+	p.tracker.Inc("summarize_started", 1)
 	if !p.wg.Go(func() { p.summarize(ev.Conversation.ID, snapshot) }) {
 		p.mu.Lock()
 		delete(p.inflight, ev.Conversation.ID)
@@ -116,8 +128,12 @@ func (p *Plugin) summarize(conv sdk.ConversationID, lines []string) {
 	}
 	summary, err := p.llm.Chat(ctx, messages)
 	if err != nil {
-		p.logger.Warn("summarize failed", "conversation", conv, "error", err)
+		p.tracker.Inc("summarize_errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("summarize failed", "conversation_id", string(conv), "error", err)
 	} else if strings.TrimSpace(summary) != "" {
+		p.tracker.Inc("summaries", 1)
+		p.tracker.Touch()
 		p.mu.Lock()
 		p.summaries[conv] = strings.TrimSpace(summary)
 		if history := p.history[conv]; len(history) >= len(lines) {
@@ -130,6 +146,8 @@ func (p *Plugin) summarize(conv sdk.ConversationID, lines []string) {
 }
 
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	p.mu.Lock()
 	summary := p.summaries[turn.Event.Conversation.ID]
 	p.mu.Unlock()
@@ -157,7 +175,22 @@ func eventText(ev sdk.Event) string {
 	return strings.TrimSpace(b.String())
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	report.Details = map[string]any{
+		"conversations": len(p.history),
+		"summaries":     len(p.summaries),
+		"threshold":     p.cfg.Threshold,
+		"max_history":   p.cfg.MaxHistory,
+	}
+	p.mu.Unlock()
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.Stopper = (*Plugin)(nil)

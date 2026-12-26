@@ -5,5 +5,9 @@ MaiBot
 configs/config.yaml
 configs/config.yaml.bak
 configs/llm.local.yaml
+configs/core.yaml
+configs/providers.yaml
+configs/plugins/*.yaml
+configs/plugins/*.yml
 *.test
 *.out

@@ -15,10 +15,17 @@ import (
 const maxToolResultBytes = 16 << 10
 
 // toolRegistry 是内核的工具注册表，负责校验、超时与结果截断。
+type toolStat struct {
+	calls  int64
+	errors int64
+	last   string
+}
+
 type toolRegistry struct {
 	mu      sync.RWMutex
 	tools   map[string]sdk.Tool
 	order   []string
+	stats   map[string]*toolStat
 	logger  *slog.Logger
 	metrics *Metrics
 }
@@ -27,7 +34,7 @@ func newToolRegistry(logger *slog.Logger, metrics *Metrics) *toolRegistry {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &toolRegistry{tools: make(map[string]sdk.Tool), logger: logger, metrics: metrics}
+	return &toolRegistry{tools: make(map[string]sdk.Tool), stats: make(map[string]*toolStat), logger: logger, metrics: metrics}
 }
 
 func (r *toolRegistry) Register(t sdk.Tool) error {
@@ -47,6 +54,9 @@ func (r *toolRegistry) Register(t sdk.Tool) error {
 	}
 	r.tools[t.Name] = t
 	r.order = append(r.order, t.Name)
+	if r.stats != nil {
+		r.stats[t.Name] = &toolStat{}
+	}
 	return nil
 }
 
@@ -116,14 +126,29 @@ func (r *toolRegistry) Execute(ctx context.Context, call sdk.ToolCall) (sdk.Tool
 		}()
 		res, err = t.Execute(c, call)
 	}()
+	r.mu.Lock()
+	if r.stats == nil {
+		r.stats = make(map[string]*toolStat)
+	}
+	st := r.stats[call.Name]
+	if st == nil {
+		st = &toolStat{}
+		r.stats[call.Name] = st
+	}
+	st.calls++
+	if err != nil {
+		st.errors++
+		st.last = err.Error()
+	}
+	r.mu.Unlock()
 	if err != nil {
 		if r.metrics != nil {
 			r.metrics.ToolErrors.Add(1)
 		}
-		r.logger.Warn("tool call failed", "tool", call.Name, "duration_ms", time.Since(started).Milliseconds(), "error", err)
+		r.logger.Warn("tool call failed", "tool", call.Name, "turn_id", call.TurnID, "conversation_id", call.Conversation.ID, "duration_ms", time.Since(started).Milliseconds(), "error", err)
 		return sdk.ToolResult{}, err
 	}
-	r.logger.Debug("tool call", "tool", call.Name, "duration_ms", time.Since(started).Milliseconds())
+	r.logger.Debug("tool call", "tool", call.Name, "turn_id", call.TurnID, "conversation_id", call.Conversation.ID, "duration_ms", time.Since(started).Milliseconds())
 	if len(res.Text) > maxToolResultBytes {
 		cut := maxToolResultBytes
 		for cut > 0 && !utf8.ValidString(res.Text[:cut]) {
@@ -138,6 +163,16 @@ func (r *toolRegistry) Execute(ctx context.Context, call sdk.ToolCall) (sdk.Tool
 }
 
 var errPermissionDenied = &sdk.Error{Code: sdk.ErrPermission, Message: "permission denied"}
+
+func (r *toolRegistry) StatsSnapshot() map[string]toolStat {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make(map[string]toolStat, len(r.stats))
+	for name, st := range r.stats {
+		out[name] = *st
+	}
+	return out
+}
 
 func (r *toolRegistry) Names() []string {
 	r.mu.RLock()

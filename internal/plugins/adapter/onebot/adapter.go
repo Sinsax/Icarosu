@@ -24,7 +24,9 @@ type Client interface {
 }
 
 // Adapter 把 OneBot v11 事件/动作翻译成 sdk.Event/sdk.Action。
+// 通过 Plugin 构造时由 Plugin 管理连接生命周期；直接 New/NewWithAdmins 时为独立适配器。
 type Adapter struct {
+	p      *Plugin
 	client Client
 	logger *slog.Logger
 	emit   sdk.EmitFunc
@@ -49,6 +51,9 @@ func NewWithAdmins(client Client, adminIDs []int64, logger *slog.Logger) *Adapte
 func (a *Adapter) ID() string { return "onebot" }
 
 func (a *Adapter) Start(ctx context.Context, emit sdk.EmitFunc) error {
+	if a.p != nil {
+		return a.p.startWithEmit(ctx, emit)
+	}
 	a.emit = emit
 	a.client.SetMessageHandler(func(ctx context.Context, evt qq.Event) {
 		out, ok := NormalizeWithAdmins(evt, a.admins)
@@ -62,7 +67,13 @@ func (a *Adapter) Start(ctx context.Context, emit sdk.EmitFunc) error {
 	return a.client.Connect(ctx)
 }
 
-func (a *Adapter) Close() error { return a.client.Close() }
+func (a *Adapter) Close() error {
+	if a.p != nil {
+		a.p.stopConnection("adapter closed")
+		return nil
+	}
+	return a.client.Close()
+}
 
 func (a *Adapter) Capabilities() []string {
 	return []string{"text", "image", "reply", "mention", "member_list"}
@@ -70,6 +81,13 @@ func (a *Adapter) Capabilities() []string {
 
 // ListMembers 实现 sdk.MemberDirectory。
 func (a *Adapter) ListMembers(ctx context.Context, conversation sdk.Conversation) ([]sdk.Member, error) {
+	if a.p != nil {
+		return a.p.listMembers(ctx, conversation)
+	}
+	return listMembersViaClient(ctx, a.client, conversation)
+}
+
+func listMembersViaClient(ctx context.Context, client Client, conversation sdk.Conversation) ([]sdk.Member, error) {
 	if conversation.Kind != "group" {
 		return nil, fmt.Errorf("member list requires a group conversation")
 	}
@@ -77,7 +95,7 @@ func (a *Adapter) ListMembers(ctx context.Context, conversation sdk.Conversation
 	if err != nil {
 		return nil, err
 	}
-	members, err := a.client.GetGroupMemberList(ctx, groupID)
+	members, err := client.GetGroupMemberList(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -100,6 +118,13 @@ func (a *Adapter) ListMembers(ctx context.Context, conversation sdk.Conversation
 var _ sdk.MemberDirectory = (*Adapter)(nil)
 
 func (a *Adapter) Send(ctx context.Context, action sdk.Action) error {
+	if a.p != nil {
+		return a.p.send(ctx, action)
+	}
+	return sendViaClient(ctx, a.client, action)
+}
+
+func sendViaClient(ctx context.Context, client Client, action sdk.Action) error {
 	if action.Silent {
 		return nil
 	}
@@ -113,9 +138,9 @@ func (a *Adapter) Send(ctx context.Context, action sdk.Action) error {
 	}
 	switch action.Conversation.Kind {
 	case "group":
-		return a.client.SendGroupRaw(ctx, nativeID, segments)
+		return client.SendGroupRaw(ctx, nativeID, segments)
 	case "private":
-		return a.client.SendPrivateRaw(ctx, nativeID, segments)
+		return client.SendPrivateRaw(ctx, nativeID, segments)
 	default:
 		return fmt.Errorf("unsupported conversation kind %q", action.Conversation.Kind)
 	}

@@ -3,6 +3,7 @@ package onebot_test
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"icarosu/internal/plugins/adapter/onebot"
@@ -11,22 +12,63 @@ import (
 )
 
 type fakeClient struct {
+	mu        sync.Mutex
 	handler   qq.MessageHandler
 	group     []any
 	private   []any
 	closed    bool
 	connected bool
+	connects  int
 }
 
-func (f *fakeClient) SetMessageHandler(h qq.MessageHandler) { f.handler = h }
-func (f *fakeClient) Connect(ctx context.Context) error     { f.connected = true; return nil }
-func (f *fakeClient) Close() error                          { f.closed = true; return nil }
+func (f *fakeClient) SetMessageHandler(h qq.MessageHandler) {
+	f.mu.Lock()
+	f.handler = h
+	f.mu.Unlock()
+}
+func (f *fakeClient) handlerSnapshot() qq.MessageHandler {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.handler
+}
+func (f *fakeClient) connectCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.connects
+}
+func (f *fakeClient) closedSnapshot() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.closed
+}
+func (f *fakeClient) privateCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.private)
+}
+func (f *fakeClient) Connect(ctx context.Context) error {
+	f.mu.Lock()
+	f.connected = true
+	f.connects++
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeClient) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeClient) SendGroupRaw(ctx context.Context, groupID int64, message any) error {
+	f.mu.Lock()
 	f.group = append(f.group, message)
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeClient) SendPrivateRaw(ctx context.Context, userID int64, message any) error {
+	f.mu.Lock()
 	f.private = append(f.private, message)
+	f.mu.Unlock()
 	return nil
 }
 func (f *fakeClient) GetGroupMemberList(ctx context.Context, groupID int64) ([]qq.GroupMember, error) {
@@ -184,10 +226,10 @@ func TestAdapterStartEmitsNormalizedEvent(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if !client.connected || client.handler == nil {
+	if !client.connected || client.handlerSnapshot() == nil {
 		t.Fatal("adapter should connect and set handler")
 	}
-	client.handler(context.Background(), groupMessage())
+	client.handlerSnapshot()(context.Background(), groupMessage())
 	if got.Conversation.ID != "qq:group:100" {
 		t.Fatalf("unexpected emitted event: %+v", got)
 	}

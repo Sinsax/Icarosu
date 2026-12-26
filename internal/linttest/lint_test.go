@@ -52,10 +52,15 @@ func isIgnoredScanPath(path string) bool {
 		"configs/config.yaml",
 		"configs/config.yaml.bak",
 		"configs/llm.local.yaml",
+		"configs/core.yaml",
+		"configs/providers.yaml",
 	} {
 		if clean == ignored {
 			return true
 		}
+	}
+	if strings.HasPrefix(clean, "configs/plugins/") && (strings.HasSuffix(clean, ".yaml") || strings.HasSuffix(clean, ".yml")) {
+		return true
 	}
 	return false
 }

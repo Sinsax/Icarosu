@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
 	"icarosu/internal/store"
 )
@@ -30,7 +31,8 @@ type Config struct {
 	DefaultRecallLimit int  `json:"default_recall_limit"`
 }
 
-func defaultConfig() Config {
+// DefaultConfig 返回 memory.tiered 的默认配置。
+func DefaultConfig() Config {
 	return Config{
 		RecentMax:          20,
 		CompressAfter:      10,
@@ -49,10 +51,11 @@ type entry struct {
 const assistantName = "助手"
 
 type Plugin struct {
-	store  Store
-	llm    sdk.LLM
-	logger *slog.Logger
-	cfg    Config
+	store   Store
+	llm     sdk.LLM
+	logger  *slog.Logger
+	tracker *observe.Tracker
+	cfg     Config
 
 	mu        sync.Mutex
 	recent    map[sdk.ConversationID][]entry
@@ -61,12 +64,13 @@ type Plugin struct {
 	inflight  map[sdk.ConversationID]bool
 }
 
-func New() sdk.Plugin { return NewWithStore(nil, defaultConfig(), nil, nil) }
+func New() sdk.Plugin { return NewWithStore(nil, DefaultConfig(), nil, nil) }
 
 func NewWithStore(st Store, cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "memory.tiered")
 	if cfg.RecentMax <= 0 {
 		cfg.RecentMax = 20
 	}
@@ -83,6 +87,7 @@ func NewWithStore(st Store, cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Pl
 		store:     st,
 		llm:       llm,
 		logger:    logger,
+		tracker:   observe.New("memory.tiered", "plugin"),
 		cfg:       cfg,
 		recent:    make(map[sdk.ConversationID][]entry),
 		pending:   make(map[sdk.ConversationID][]entry),
@@ -105,6 +110,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 	if text == "" {
 		return
 	}
+	p.tracker.Inc("observed", 1)
+	p.tracker.Touch()
 	conv := ev.Conversation.ID
 	e := entry{eventID: ev.ID, actor: ev.Actor.Name, text: text}
 
@@ -136,7 +143,11 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 			Strength:   1,
 		}
 		if _, err := p.store.SaveMemoryItem(item); err != nil {
-			p.logger.Debug("archive memory failed", "conversation", conv, "error", err)
+			p.tracker.Inc("archive_errors", 1)
+			p.tracker.SetError(err)
+			p.logger.Warn("archive memory failed", "conversation_id", string(conv), "error", err)
+		} else {
+			p.tracker.Inc("archived", 1)
 		}
 	}
 }
@@ -164,6 +175,8 @@ func (p *Plugin) AfterTurn(ctx context.Context, turn *sdk.Turn, res sdk.TurnResu
 		if text == "" {
 			continue
 		}
+		p.tracker.Inc("assistant_recorded", 1)
+		p.tracker.Touch()
 		e := entry{actor: assistantName, text: text}
 		p.mu.Lock()
 		list := append(p.recent[conv], e)
@@ -183,7 +196,11 @@ func (p *Plugin) AfterTurn(ctx context.Context, turn *sdk.Turn, res sdk.TurnResu
 				Confidence: 0.6,
 				Strength:   1,
 			}); err != nil {
-				p.logger.Debug("archive assistant memory failed", "conversation", conv, "error", err)
+				p.tracker.Inc("archive_errors", 1)
+				p.tracker.SetError(err)
+				p.logger.Warn("archive assistant memory failed", "conversation_id", string(conv), "error", err)
+			} else {
+				p.tracker.Inc("archived", 1)
 			}
 		}
 	}
@@ -208,7 +225,9 @@ func (p *Plugin) summarize(conv sdk.ConversationID, pending []entry) {
 		{Role: "user", Content: strings.Join(lines, "\n")},
 	})
 	if err != nil {
-		p.logger.Warn("memory summarize failed", "conversation", conv, "error", err)
+		p.tracker.Inc("summarize_errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("memory summarize failed", "conversation_id", string(conv), "error", err)
 		return
 	}
 	summary = strings.TrimSpace(summary)
@@ -227,6 +246,9 @@ func (p *Plugin) summarize(conv sdk.ConversationID, pending []entry) {
 	}
 	p.mu.Unlock()
 
+	p.tracker.Inc("summaries", 1)
+	p.tracker.Touch()
+	p.logger.Debug("memory summarized", "conversation_id", string(conv))
 	if p.store != nil {
 		_, _ = p.store.SaveMemoryItem(store.MemoryItemRecord{
 			Scope:      string(conv),
@@ -241,6 +263,8 @@ func (p *Plugin) summarize(conv sdk.ConversationID, pending []entry) {
 
 // Provide 注入最近窗口与滚动摘要。
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	conv := turn.Event.Conversation.ID
 	p.mu.Lock()
 	recent := append([]entry(nil), p.recent[conv]...)
@@ -290,6 +314,8 @@ func (p *Plugin) Tools() []sdk.Tool {
 				`"limit":{"type":"integer","description":"返回条数，默认 5"},` +
 				`"scope":{"type":"string","description":"可选：当前会话 ID 或 global"}},"required":["query"]}`),
 			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_recall_calls", 1)
+				p.tracker.Touch()
 				if p.store == nil {
 					return sdk.ToolResult{}, fmt.Errorf("memory store is not configured")
 				}
@@ -333,6 +359,8 @@ func (p *Plugin) Tools() []sdk.Tool {
 				`"tags":{"type":"array","items":{"type":"string"}},` +
 				`"scope":{"type":"string","description":"可选：当前会话 ID 或 global"}},"required":["content"]}`),
 			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_save_calls", 1)
+				p.tracker.Touch()
 				if p.store == nil {
 					return sdk.ToolResult{}, fmt.Errorf("memory store is not configured")
 				}
@@ -398,7 +426,33 @@ func eventText(ev sdk.Event) string {
 	return strings.TrimSpace(b.String())
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	conversations := len(p.recent)
+	recent := 0
+	pending := 0
+	for _, list := range p.recent {
+		recent += len(list)
+	}
+	for _, list := range p.pending {
+		pending += len(list)
+	}
+	summaries := len(p.summaries)
+	p.mu.Unlock()
+	report.Details = map[string]any{
+		"conversations":  conversations,
+		"recent_entries": recent,
+		"pending":        pending,
+		"summaries":      summaries,
+		"archive":        p.store != nil && p.cfg.ArchiveEnabled,
+	}
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.ToolProvider = (*Plugin)(nil)

@@ -55,6 +55,7 @@ type Kernel struct {
 	dedupMax   int
 	startedIDs []string
 	started    bool
+	startedAt  time.Time
 	traceMu    sync.Mutex
 	traces     []sdk.Trace
 	traceLimit int
@@ -113,6 +114,10 @@ func New(opts Options) *Kernel {
 	return k
 }
 
+func (k *Kernel) moduleLogger(module string) *slog.Logger {
+	return k.opts.Logger.With("module", module)
+}
+
 // Runner 返回通用后台任务执行器。
 func (k *Kernel) Runner() sdk.Runner { return k.runner }
 
@@ -140,7 +145,7 @@ func (k *Kernel) EmitAfter(ctx context.Context, delay time.Duration, ev sdk.Even
 	}
 	timer := time.AfterFunc(delay, func() {
 		if err := k.Emit(context.Background(), ev); err != nil {
-			k.opts.Logger.Debug("delayed event dropped", "kind", ev.Kind, "error", err)
+			k.moduleLogger("kernel").Debug("delayed event dropped", "kind", ev.Kind, "error", err)
 		}
 	})
 	k.timersMu.Lock()
@@ -263,22 +268,44 @@ func (k *Kernel) HandleEvent(ctx context.Context, ev sdk.Event) (sdk.TurnResult,
 	if engine == nil {
 		return sdk.TurnResult{}, fmt.Errorf("kernel is not initialized")
 	}
+	k.metrics.Events.Add(1)
 	if !k.markSeen(ev.ID) {
+		k.metrics.EventsDup.Add(1)
+		k.moduleLogger("kernel").Debug("duplicate event dropped", "event_id", ev.ID, "conversation_id", ev.Conversation.ID, "kind", ev.Kind)
 		return sdk.TurnResult{Decision: sdk.Decision{Kind: sdk.DecisionSilent, Reason: "duplicate"}}, nil
 	}
+	k.moduleLogger("kernel").Info("event received", "event_id", ev.ID, "conversation_id", ev.Conversation.ID, "kind", ev.Kind, "adapter", ev.Conversation.AdapterID, "actor_id", ev.Actor.ID)
 	for _, o := range observers {
 		k.observe(ctx, o, ev)
 	}
 	k.metrics.Turns.Add(1)
+	started := time.Now()
 	res, err := engine.Run(ctx, ev)
+	latency := time.Since(started).Milliseconds()
+	k.recordTurnDecision(res.Decision)
 	if err != nil {
 		k.metrics.TurnErrors.Add(1)
-		k.opts.Logger.Warn("turn failed", "event", ev.ID, "conversation", ev.Conversation.ID, "error", err)
+		k.moduleLogger("kernel").Warn("turn failed", "turn_id", res.TurnID, "event_id", ev.ID, "conversation_id", ev.Conversation.ID, "duration_ms", latency, "error", err)
+	} else {
+		k.moduleLogger("kernel").Info("turn completed", "turn_id", res.TurnID, "event_id", ev.ID, "conversation_id", ev.Conversation.ID, "decision", string(res.Decision.Kind), "reason", res.Decision.Reason, "actions", len(res.Actions), "duration_ms", latency)
 	}
 	if res.Trace != nil {
 		k.addTrace(*res.Trace)
 	}
 	return res, err
+}
+
+func (k *Kernel) recordTurnDecision(d sdk.Decision) {
+	switch d.Kind {
+	case sdk.DecisionReply:
+		k.metrics.TurnsReply.Add(1)
+	case sdk.DecisionSilent:
+		k.metrics.TurnsSilent.Add(1)
+	case sdk.DecisionObserve:
+		k.metrics.TurnsObserve.Add(1)
+	case sdk.DecisionDefer:
+		k.metrics.TurnsDefer.Add(1)
+	}
 }
 
 // Engine 返回当前回合引擎（可能为 nil）。
@@ -354,8 +381,12 @@ func (k *Kernel) Metrics() map[string]int64 { return k.metrics.Snapshot() }
 
 func (k *Kernel) setHealth(id string, h sdk.Health) {
 	k.healthMu.Lock()
+	prev, ok := k.health[id]
 	k.health[id] = h
 	k.healthMu.Unlock()
+	if ok && (prev.Status != h.Status || prev.Message != h.Message) {
+		k.moduleLogger("kernel").Warn("plugin health changed", "plugin_id", id, "from", string(prev.Status), "to", string(h.Status), "message", h.Message)
+	}
 }
 
 func (k *Kernel) getHealth(id string) sdk.Health {
@@ -419,7 +450,7 @@ var _ sdk.AdminView = (*Kernel)(nil)
 func (k *Kernel) observe(ctx context.Context, o sdk.Observer, ev sdk.Event) {
 	defer func() {
 		if r := recover(); r != nil {
-			k.opts.Logger.Error("observer panic", "panic", r)
+			k.moduleLogger("kernel").Error("observer panic", "panic", r)
 		}
 	}()
 	o.Observe(ctx, ev)
@@ -443,15 +474,22 @@ func (k *Kernel) Start(ctx context.Context) error {
 		k.started = false
 	}
 
+	k.moduleLogger("kernel").Info("kernel starting", "plugins", len(k.reg.order), "workers", k.opts.SchedulerWorkers, "buffer", k.opts.SchedulerBuffer)
 	for _, id := range k.reg.order {
 		rec := k.reg.records[id]
 		if err := k.callStart(ctx, rec.plugin); err != nil {
+			rec.lastError = err.Error()
 			k.setHealth(id, sdk.Failed(err.Error()))
+			k.moduleLogger("kernel").Error("plugin start failed", "plugin_id", id, "error", err)
 			rollback()
 			return fmt.Errorf("start plugin %q: %w", id, err)
 		}
 		started = append(started, id)
+		rec.running = true
+		rec.startedAt = time.Now()
+		rec.lastError = ""
 		k.setHealth(id, sdk.Healthy())
+		k.moduleLogger("kernel").Info("plugin started", "plugin_id", id)
 	}
 
 	for _, id := range k.reg.order {
@@ -474,6 +512,7 @@ func (k *Kernel) Start(ctx context.Context) error {
 				rollback()
 				return fmt.Errorf("register adapter for %q: %w", id, err)
 			}
+			k.moduleLogger("kernel").Info("adapter registered", "plugin_id", id, "adapter", adapter.ID())
 		}
 	}
 
@@ -487,16 +526,17 @@ func (k *Kernel) Start(ctx context.Context) error {
 	}
 	k.startedIDs = started
 	k.started = true
+	k.startedAt = time.Now()
 	return nil
 }
 
 func (k *Kernel) startAdapters(ctx context.Context) error {
 	// 调度器使用独立生命周期：进程收到 SIGTERM 时先停止 adapter，再由 Stop 排空队列；
 	// 若直接继承 signal ctx，worker 会在 Stop 前退出并丢弃积压事件。
-	scheduler := NewScheduler(context.Background(), k.opts.SchedulerWorkers, k.opts.SchedulerBuffer, func(ctx context.Context, ev sdk.Event) error {
+	scheduler := NewSchedulerWithOptions(context.Background(), k.opts.SchedulerWorkers, k.opts.SchedulerBuffer, func(ctx context.Context, ev sdk.Event) error {
 		_, err := k.HandleEvent(ctx, ev)
 		return err
-	})
+	}, SchedulerOptions{Logger: k.moduleLogger("scheduler"), Metrics: k.metrics})
 	k.schedMu.Lock()
 	k.scheduler = scheduler
 	k.schedMu.Unlock()
@@ -505,9 +545,11 @@ func (k *Kernel) startAdapters(ctx context.Context) error {
 		if err := adapter.Start(ctx, func(ctx context.Context, ev sdk.Event) {
 			k.submitEvent(ctx, ev)
 		}); err != nil {
+			k.moduleLogger("kernel").Error("adapter start failed", "adapter", adapter.ID(), "error", err)
 			return fmt.Errorf("start adapter %q: %w", adapter.ID(), err)
 		}
 		k.adapters = append(k.adapters, adapter)
+		k.moduleLogger("kernel").Info("adapter started", "adapter", adapter.ID())
 	}
 	return nil
 }
@@ -518,7 +560,8 @@ func (k *Kernel) submitEvent(ctx context.Context, ev sdk.Event) {
 	k.schedMu.RUnlock()
 	if scheduler != nil {
 		if err := scheduler.Submit(ctx, ev); err != nil && err != ErrSchedulerClosed {
-			k.opts.Logger.Warn("event dropped", "conversation", ev.Conversation.ID, "error", err)
+			k.metrics.EventsDropped.Add(1)
+			k.moduleLogger("kernel").Warn("event dropped", "event_id", ev.ID, "conversation_id", ev.Conversation.ID, "error", err)
 		}
 	}
 }
@@ -544,6 +587,7 @@ func (k *Kernel) Stop(ctx context.Context) error {
 	defer k.controlMu.Unlock()
 
 	// 先取消子 agent 并等待其退出，避免排空阶段被长任务卡住。
+	k.moduleLogger("kernel").Info("kernel stopping")
 	k.runner.stop(ctx)
 	k.stopTimers()
 
@@ -561,6 +605,7 @@ func (k *Kernel) Stop(ctx context.Context) error {
 	k.engine = nil
 	k.observers = nil
 	k.engineMu.Unlock()
+	k.moduleLogger("kernel").Info("kernel stopped")
 	return err
 }
 
@@ -572,14 +617,18 @@ func (k *Kernel) stopIDs(ctx context.Context, ids []string) error {
 		if rec == nil {
 			continue
 		}
+		rec.running = false
 		if err := k.callStop(ctx, rec.plugin); err != nil {
+			rec.lastError = err.Error()
 			if firstErr == nil {
 				firstErr = fmt.Errorf("stop plugin %q: %w", id, err)
 			}
 			k.setHealth(id, sdk.Failed(err.Error()))
+			k.moduleLogger("kernel").Warn("plugin stop failed", "plugin_id", id, "error", err)
 			continue
 		}
 		k.setHealth(id, sdk.Healthy())
+		k.moduleLogger("kernel").Info("plugin stopped", "plugin_id", id)
 	}
 	return firstErr
 }

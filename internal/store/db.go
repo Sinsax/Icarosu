@@ -1,20 +1,34 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
 	"icarosu/internal/config"
+	"icarosu/internal/sdk"
 )
 
 // Store 是 SQLite 长期存储。
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	driver string
+	dsn    string
+	logger *slog.Logger
+
+	mu        sync.RWMutex
+	version   int
+	lastError string
+	lastAt    time.Time
+	closed    bool
 }
 
 // Open 打开（或创建）SQLite 数据库。
@@ -38,6 +52,7 @@ func Open(cfg config.StoreConfig) (*Store, error) {
 	if driver == "sqlite" {
 		dsn = sqliteDSN(dsn)
 	}
+	log := slog.Default().With("module", "store")
 	db, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open store: %w", err)
@@ -54,11 +69,13 @@ func Open(cfg config.StoreConfig) (*Store, error) {
 		db.SetMaxIdleConns(4)
 	}
 
-	s := &Store{db: db}
+	s := &Store{db: db, driver: driver, dsn: cfg.DSN, logger: log}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
+		log.Warn("store open failed", "driver", driver, "error", err)
 		return nil, err
 	}
+	log.Info("store opened", "driver", driver, "schema_version", s.version)
 	return s, nil
 }
 
@@ -110,7 +127,11 @@ func (s *Store) migrate() error {
 			return err
 		}
 		version = m.version
+		s.logger.Info("store migrated", "schema_version", m.version)
 	}
+	s.mu.Lock()
+	s.version = version
+	s.mu.Unlock()
 	return nil
 }
 
@@ -139,5 +160,44 @@ func (s *Store) applyMigration(version int, statements []string) error {
 
 // Close 关闭数据库连接。
 func (s *Store) Close() error {
-	return s.db.Close()
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	err := s.db.Close()
+	if err != nil {
+		s.logger.Warn("store close failed", "error", err)
+	} else {
+		s.logger.Info("store closed")
+	}
+	return err
 }
+
+// Report 实现 sdk.Reporter。
+func (s *Store) Report(ctx context.Context) sdk.ModuleReport {
+	s.mu.RLock()
+	version, lastErr, lastAt, closed := s.version, s.lastError, s.lastAt, s.closed
+	s.mu.RUnlock()
+	status := "running"
+	if closed {
+		status = "stopped"
+	}
+	report := sdk.ModuleReport{
+		ID:        "service.store",
+		Name:      "store",
+		Kind:      "service",
+		Status:    status,
+		Health:    sdk.Healthy(),
+		LastError: lastErr,
+		Details: map[string]any{
+			"driver":         s.driver,
+			"dsn":            s.dsn,
+			"schema_version": version,
+		},
+	}
+	if !lastAt.IsZero() {
+		report.LastActivity = &lastAt
+	}
+	return report
+}
+
+var _ sdk.Reporter = (*Store)(nil)

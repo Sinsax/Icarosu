@@ -6,6 +6,7 @@ import (
 	"strings"
 )
 
+// New 创建输出到 stdout 的文本 logger。
 func New(level string) *slog.Logger {
 	var lvl slog.Level
 	switch strings.ToLower(level) {

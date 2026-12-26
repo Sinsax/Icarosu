@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"icarosu/internal/observe"
 	"icarosu/internal/plugins/reflection/internal/async"
 	"icarosu/internal/sdk"
 )
@@ -21,6 +22,7 @@ type Plugin struct {
 	mu          sync.Mutex
 	llm         sdk.LLM
 	logger      *slog.Logger
+	tracker     *observe.Tracker
 	cfg         Config
 	counts      map[sdk.ConversationID]int
 	expressions map[sdk.ConversationID][]string
@@ -30,14 +32,20 @@ type Plugin struct {
 	wg          async.Group
 }
 
+// DefaultConfig 返回 reflection.stylelearn 的默认配置。
+func DefaultConfig() Config {
+	return Config{SampleEvery: 20, MaxSamples: 10}
+}
+
 func New() sdk.Plugin {
-	return NewWithConfig(Config{SampleEvery: 20, MaxSamples: 10}, nil, nil)
+	return NewWithConfig(DefaultConfig(), nil, nil)
 }
 
 func NewWithConfig(cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Plugin {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	logger = logger.With("module", "plugin", "plugin_id", "reflection.stylelearn")
 	if cfg.SampleEvery <= 0 {
 		cfg.SampleEvery = 20
 	}
@@ -47,6 +55,7 @@ func NewWithConfig(cfg Config, llm sdk.LLM, logger *slog.Logger) sdk.Plugin {
 	p := &Plugin{
 		llm:         llm,
 		logger:      logger,
+		tracker:     observe.New("reflection.stylelearn", "plugin"),
 		cfg:         cfg,
 		counts:      make(map[sdk.ConversationID]int),
 		expressions: make(map[sdk.ConversationID][]string),
@@ -90,6 +99,8 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 		}
 		return
 	}
+	p.tracker.Inc("sampled", 1)
+	p.tracker.Touch()
 	if !p.wg.Go(func() { p.learn(ev.Conversation.ID, text) }) {
 		p.mu.Lock()
 		delete(p.inflight, ev.Conversation.ID)
@@ -112,7 +123,9 @@ func (p *Plugin) learn(conv sdk.ConversationID, text string) {
 		{Role: "user", Content: prompt},
 	})
 	if err != nil {
-		p.logger.Warn("style learn failed", "conversation", conv, "error", err)
+		p.tracker.Inc("learn_errors", 1)
+		p.tracker.SetError(err)
+		p.logger.Warn("style learn failed", "conversation_id", string(conv), "error", err)
 		return
 	}
 	var result struct {
@@ -130,9 +143,13 @@ func (p *Plugin) learn(conv sdk.ConversationID, text string) {
 	}
 	p.expressions[conv] = list
 	p.mu.Unlock()
+	p.tracker.Inc("learned", 1)
+	p.tracker.Touch()
 }
 
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
+	p.tracker.Inc("provides", 1)
+	p.tracker.Touch()
 	p.mu.Lock()
 	list := append([]string(nil), p.expressions[turn.Event.Conversation.ID]...)
 	p.mu.Unlock()
@@ -168,7 +185,26 @@ func cleanJSON(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// Report 实现 sdk.Reporter。
+func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
+	report := p.tracker.Report()
+	p.mu.Lock()
+	conversations := len(p.expressions)
+	items := 0
+	for _, list := range p.expressions {
+		items += len(list)
+	}
+	p.mu.Unlock()
+	report.Details = map[string]any{
+		"conversations": conversations,
+		"expressions":   items,
+		"sample_every":  p.cfg.SampleEvery,
+	}
+	return report
+}
+
 var _ sdk.Plugin = (*Plugin)(nil)
+var _ sdk.Reporter = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
 var _ sdk.Stopper = (*Plugin)(nil)

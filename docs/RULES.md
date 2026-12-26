@@ -71,7 +71,7 @@
 | R6 | 插件身份 = `ID()`（非空且唯一）；不再有 manifest.yaml / capability 依赖声明；schema 与 manual 仍作为插件资产保留 | 构造器注入让依赖编译期可见，清单校验不再提供信息 | <code>linttest</code> 校验 bundle ID 唯一 + secret-scan |
 | R7 | 插件依赖由构造器注入（显式传入 config/llm/store/logger 等）；不再有 capability registry / provides / requires / 拓扑排序 | 依赖编译期可见，避免隐式服务定位器 | 构造器签名 + 单例接口冲突在 Register 期校验 |
 | R8 | 插件实现 `ID()`，可选 `Start/Stop/Health`（实现即调用）；Stop 逆序、带超时；不再有 `Init` 与运行时启停/热重载，关闭 = 启动时不注册 | 生命周期可预测，避免泄漏/残留；单机 bot 不需要热重载 | 生命周期契约测试 + 启动失败回滚测试 |
-| R9 | 配置只在启动时读取；插件配置来自 config.yaml 顶层 `plugins:<id>`（缺失时回退旧字段）；不做运行时配置热更新 | 避免半初始化状态与重建引擎复杂度 | 启动装配 + 配置加载单测 |
+| R9 | 配置只在启动时读取；核心与内置插件配置来自 `core.yaml`（`plugins.<id>`），Provider 来自 `providers.yaml`，第三方插件来自 `plugins/<id>.yaml`；不做运行时配置热更新 | 避免半初始化状态与重建引擎复杂度 | 启动装配 + 配置加载单测 |
 | R10 | 插件失败必须降级/隔离，不得拖垮内核 | 一个插件 bug ≠ 整机下线 | panic 注入测试 + health 单测 |
 
 ### C. 回合与并发

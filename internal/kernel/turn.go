@@ -77,6 +77,10 @@ func (e *TurnEngine) RegisterTool(t sdk.Tool) error {
 	return reg.Register(t)
 }
 
+func (e *TurnEngine) log() *slog.Logger {
+	return e.opts.Logger.With("module", "turn")
+}
+
 func (e *TurnEngine) nextTurnID() sdk.TurnID {
 	return sdk.TurnID(fmt.Sprintf("t_%d_%d", time.Now().UnixNano(), e.seq.Add(1)))
 }
@@ -102,6 +106,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 
 	for _, hook := range e.opts.Hooks {
 		if err := e.callHook(ctx, hook, true, turn, sdk.TurnResult{}); err != nil {
+			e.log().Warn("before-turn hook failed", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "error", err)
 			trace.Errors = append(trace.Errors, sdk.TraceError{Stage: "hook.before", Code: string(sdk.ErrPluginPanic), Message: err.Error()})
 			decision := sdk.Decision{Kind: sdk.DecisionSilent, Reason: "hook_error"}
 			turn.Decision = decision
@@ -117,6 +122,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 		blocks, err := e.callProvider(ctx, p, turn)
 		if err != nil {
 			trace.Errors = append(trace.Errors, sdk.TraceError{Stage: "context." + p.ID(), Code: "context_error", Message: err.Error()})
+			e.log().Warn("context provider failed", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "plugin_id", p.ID(), "error", err)
 			continue
 		}
 		providerRemaining := remaining
@@ -143,6 +149,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 
 	for _, policy := range e.opts.Policies {
 		if err := e.callPolicy(ctx, policy, turn); err != nil {
+			e.log().Info("policy blocked turn", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "reason", err.Error())
 			decision := sdk.Decision{Kind: sdk.DecisionSilent, Reason: "policy:" + err.Error()}
 			turn.Decision = decision
 			trace.Decision = decision
@@ -152,6 +159,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 
 	decision, err := e.decide(ctx, turn)
 	if err != nil {
+		e.log().Warn("decider failed", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "error", err)
 		decision = sdk.Decision{Kind: sdk.DecisionSilent, Reason: "decider_error"}
 		turn.Decision = decision
 		trace.Decision = decision
@@ -169,6 +177,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 		return e.finish(ctx, turn, decision, err)
 	}
 	if err := e.checkOutput(ctx, turn, reply); err != nil {
+		e.log().Info("output policy blocked reply", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "reason", err.Error())
 		silent := sdk.Decision{Kind: sdk.DecisionSilent, Reason: "output_policy"}
 		turn.Decision = silent
 		trace.Decision = silent
@@ -177,6 +186,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 	}
 	actions, err := e.render(ctx, turn, reply)
 	if err != nil {
+		e.log().Warn("render failed", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "error", err)
 		return e.finish(ctx, turn, decision, err)
 	}
 	for i := range actions {
@@ -222,6 +232,7 @@ func (e *TurnEngine) finish(ctx context.Context, turn *sdk.Turn, decision sdk.De
 	res := sdk.TurnResult{TurnID: turn.ID, Decision: decision, Actions: turn.Actions, Trace: turn.Trace, Err: err}
 	for _, hook := range e.opts.Hooks {
 		if hookErr := e.callHook(ctx, hook, false, turn, res); hookErr != nil {
+			e.log().Warn("after-turn hook failed", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID, "error", hookErr)
 			turn.Trace.Errors = append(turn.Trace.Errors, sdk.TraceError{Stage: "hook.after", Code: string(sdk.ErrPluginPanic), Message: hookErr.Error()})
 		}
 	}
@@ -380,7 +391,11 @@ func (e *TurnEngine) runToolLoopWith(ctx context.Context, messages []sdk.Message
 			})
 		}
 		if err != nil {
+			e.log().Warn("llm completion failed", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID, "round", round, "duration_ms", time.Since(started).Milliseconds(), "error", err)
 			return "", err
+		}
+		if trace != nil {
+			e.log().Debug("llm completion", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID, "round", round, "duration_ms", time.Since(started).Milliseconds(), "tool_calls", len(resp.ToolCalls))
 		}
 		if len(resp.ToolCalls) == 0 {
 			return resp.Content, nil
@@ -403,6 +418,9 @@ func (e *TurnEngine) runToolLoopWith(ctx context.Context, messages []sdk.Message
 					OK:        toolErr == nil,
 					Error:     errString(toolErr),
 				})
+			}
+			if toolErr != nil {
+				e.log().Warn("tool call failed in turn", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID, "tool", tc.Name, "duration_ms", time.Since(toolStarted).Milliseconds(), "error", toolErr)
 			}
 			content := sdk.ResultText(res)
 			if toolErr != nil {
