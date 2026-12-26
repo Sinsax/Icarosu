@@ -1,0 +1,625 @@
+package kernel
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sync"
+	"time"
+
+	"icarosu/internal/sdk"
+)
+
+// Options 是内核的可选依赖。
+type Options struct {
+	Logger           *slog.Logger
+	Clock            sdk.Clock
+	LLM              sdk.LLM
+	Timeout          time.Duration
+	SchedulerWorkers int
+	SchedulerBuffer  int
+	TraceLimit       int
+	DedupTTL         time.Duration
+	DedupMax         int
+	MaxToolRounds    int
+	MaxSelectedTools int
+	RunnerWorkers    int
+}
+
+// PluginInfo 是插件状态快照。
+type PluginInfo struct {
+	ID     string
+	Name   string
+	Health sdk.Health
+}
+
+// Kernel 是插件注册、生命周期与回合引擎的微内核。
+type Kernel struct {
+	opts       Options
+	reg        *registry
+	tools      *toolRegistry
+	actions    *actionRouter
+	engine     *TurnEngine
+	observers  []sdk.Observer
+	scheduler  *Scheduler
+	adapters   []sdk.Adapter
+	engineMu   sync.RWMutex
+	turnMu     sync.RWMutex
+	schedMu    sync.RWMutex
+	controlMu  sync.Mutex
+	healthMu   sync.Mutex
+	dedupMu    sync.Mutex
+	seen       map[sdk.EventID]time.Time
+	dedupTTL   time.Duration
+	dedupMax   int
+	startedIDs []string
+	started    bool
+	traceMu    sync.Mutex
+	traces     []sdk.Trace
+	traceLimit int
+	health     map[string]sdk.Health
+	metrics    *Metrics
+	runner     *backgroundRunner
+	agent      *agentRunner
+	timers     []*time.Timer
+	timersMu   sync.Mutex
+}
+
+// New 创建内核；零值 Options 会被补上默认 logger/clock/timeout。
+func New(opts Options) *Kernel {
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Clock == nil {
+		opts.Clock = realClock{}
+	}
+	if opts.Timeout <= 0 {
+		opts.Timeout = 5 * time.Second
+	}
+	if opts.TraceLimit <= 0 {
+		opts.TraceLimit = 200
+	}
+	if opts.DedupTTL <= 0 {
+		opts.DedupTTL = 10 * time.Minute
+	}
+	if opts.DedupMax <= 0 {
+		opts.DedupMax = 10000
+	}
+	if opts.MaxToolRounds <= 0 {
+		opts.MaxToolRounds = 5
+	}
+	if opts.MaxSelectedTools <= 0 {
+		opts.MaxSelectedTools = 16
+	}
+	if opts.RunnerWorkers <= 0 {
+		opts.RunnerWorkers = 4
+	}
+	metrics := &Metrics{}
+	k := &Kernel{
+		opts:       opts,
+		reg:        newRegistry(),
+		tools:      newToolRegistry(opts.Logger, metrics),
+		actions:    newActionRouter(opts.Logger, metrics),
+		traceLimit: opts.TraceLimit,
+		health:     make(map[string]sdk.Health),
+		metrics:    metrics,
+		seen:       make(map[sdk.EventID]time.Time),
+		dedupTTL:   opts.DedupTTL,
+		dedupMax:   opts.DedupMax,
+	}
+	k.runner = newBackgroundRunner(k)
+	k.agent = newAgentRunner(k)
+	return k
+}
+
+// Runner 返回通用后台任务执行器。
+func (k *Kernel) Runner() sdk.Runner { return k.runner }
+
+// Agent 返回建立在 Runner 之上的子 Agent 执行器（LLM + 工具循环）。
+func (k *Kernel) Agent() sdk.Agent { return k.agent }
+
+// Emitter 返回事件回投器。
+func (k *Kernel) Emitter() sdk.Emitter { return k }
+
+// Emit 把事件重新提交到会话队列。
+func (k *Kernel) Emit(ctx context.Context, ev sdk.Event) error {
+	k.schedMu.RLock()
+	scheduler := k.scheduler
+	k.schedMu.RUnlock()
+	if scheduler == nil {
+		return fmt.Errorf("scheduler is not running")
+	}
+	return scheduler.Submit(ctx, ev)
+}
+
+// EmitAfter 延迟投递事件；Stop 时取消未触发的定时器。
+func (k *Kernel) EmitAfter(ctx context.Context, delay time.Duration, ev sdk.Event) error {
+	if delay <= 0 {
+		return k.Emit(ctx, ev)
+	}
+	timer := time.AfterFunc(delay, func() {
+		if err := k.Emit(context.Background(), ev); err != nil {
+			k.opts.Logger.Debug("delayed event dropped", "kind", ev.Kind, "error", err)
+		}
+	})
+	k.timersMu.Lock()
+	k.timers = append(k.timers, timer)
+	k.timersMu.Unlock()
+	return nil
+}
+
+func (k *Kernel) stopTimers() {
+	k.timersMu.Lock()
+	timers := k.timers
+	k.timers = nil
+	k.timersMu.Unlock()
+	for _, t := range timers {
+		t.Stop()
+	}
+}
+
+var _ sdk.Emitter = (*Kernel)(nil)
+
+// Register 注册插件实例；注册阶段校验 ID 唯一与单例接口冲突。
+func (k *Kernel) Register(plugins ...sdk.Plugin) error {
+	k.controlMu.Lock()
+	defer k.controlMu.Unlock()
+	if k.started {
+		return fmt.Errorf("cannot register plugins after kernel started")
+	}
+	for _, p := range plugins {
+		if err := k.reg.register(p); err != nil {
+			return err
+		}
+	}
+	if err := singletonConflicts(k.reg.records, k.reg.order); err != nil {
+		return err
+	}
+	return nil
+}
+
+// buildEngine 从已注册的插件中收集回合依赖。
+func (k *Kernel) buildEngine(ctx context.Context) error {
+	var (
+		decider        sdk.Decider
+		renderer       sdk.Renderer
+		responder      sdk.Responder
+		selector       sdk.ToolSelector
+		providers      []sdk.ContextProvider
+		hooks          []sdk.TurnHook
+		policies       []sdk.Policy
+		outputPolicies []sdk.OutputPolicy
+		observers      []sdk.Observer
+	)
+	for _, id := range k.reg.order {
+		rec := k.reg.records[id]
+		if rec == nil {
+			continue
+		}
+		p := rec.plugin
+		if d, ok := p.(sdk.Decider); ok {
+			decider = d
+		}
+		if r, ok := p.(sdk.Renderer); ok {
+			renderer = r
+		}
+		if r, ok := p.(sdk.Responder); ok {
+			responder = r
+		}
+		if s, ok := p.(sdk.ToolSelector); ok {
+			selector = s
+		}
+		if cp, ok := p.(sdk.ContextProvider); ok {
+			providers = append(providers, cp)
+		}
+		if h, ok := p.(sdk.TurnHook); ok {
+			hooks = append(hooks, h)
+		}
+		if pol, ok := p.(sdk.Policy); ok {
+			policies = append(policies, pol)
+		}
+		if op, ok := p.(sdk.OutputPolicy); ok {
+			outputPolicies = append(outputPolicies, op)
+		}
+		if o, ok := p.(sdk.Observer); ok {
+			observers = append(observers, o)
+		}
+	}
+	engine := NewTurnEngine(TurnOptions{
+		Logger:           k.opts.Logger,
+		Clock:            k.opts.Clock,
+		LLM:              k.opts.LLM,
+		Actions:          k.actions,
+		Tools:            k.tools,
+		Providers:        providers,
+		Hooks:            hooks,
+		Policies:         policies,
+		OutputPolicies:   outputPolicies,
+		Decider:          decider,
+		Renderer:         renderer,
+		Responder:        responder,
+		ToolSelector:     selector,
+		MaxToolRounds:    k.opts.MaxToolRounds,
+		MaxSelectedTools: k.opts.MaxSelectedTools,
+		Timeout:          k.opts.Timeout,
+	})
+	k.engineMu.Lock()
+	k.observers = observers
+	k.engine = engine
+	k.engineMu.Unlock()
+	return nil
+}
+
+// HandleEvent 先让 Observer 记录/观察，再执行一个回合。
+func (k *Kernel) HandleEvent(ctx context.Context, ev sdk.Event) (sdk.TurnResult, error) {
+	k.turnMu.RLock()
+	defer k.turnMu.RUnlock()
+
+	k.engineMu.RLock()
+	engine := k.engine
+	observers := append([]sdk.Observer(nil), k.observers...)
+	k.engineMu.RUnlock()
+	if engine == nil {
+		return sdk.TurnResult{}, fmt.Errorf("kernel is not initialized")
+	}
+	if !k.markSeen(ev.ID) {
+		return sdk.TurnResult{Decision: sdk.Decision{Kind: sdk.DecisionSilent, Reason: "duplicate"}}, nil
+	}
+	for _, o := range observers {
+		k.observe(ctx, o, ev)
+	}
+	k.metrics.Turns.Add(1)
+	res, err := engine.Run(ctx, ev)
+	if err != nil {
+		k.metrics.TurnErrors.Add(1)
+	}
+	if res.Trace != nil {
+		k.addTrace(*res.Trace)
+	}
+	return res, err
+}
+
+// Engine 返回当前回合引擎（可能为 nil）。
+func (k *Kernel) Engine() *TurnEngine {
+	k.engineMu.RLock()
+	defer k.engineMu.RUnlock()
+	return k.engine
+}
+
+func (k *Kernel) markSeen(id sdk.EventID) bool {
+	if id == "" {
+		return true
+	}
+	now := k.opts.Clock.Now()
+
+	k.dedupMu.Lock()
+	defer k.dedupMu.Unlock()
+	if seen, ok := k.seen[id]; ok && now.Sub(seen) < k.dedupTTL {
+		return false
+	}
+	if len(k.seen) >= k.dedupMax {
+		for eventID, seenAt := range k.seen {
+			if now.Sub(seenAt) >= k.dedupTTL {
+				delete(k.seen, eventID)
+			}
+		}
+	}
+	if len(k.seen) >= k.dedupMax {
+		var oldestID sdk.EventID
+		var oldest time.Time
+		for eventID, seenAt := range k.seen {
+			if oldest.IsZero() || seenAt.Before(oldest) {
+				oldestID, oldest = eventID, seenAt
+			}
+		}
+		delete(k.seen, oldestID)
+	}
+	k.seen[id] = now
+	return true
+}
+
+func (k *Kernel) addTrace(t sdk.Trace) {
+	k.traceMu.Lock()
+	defer k.traceMu.Unlock()
+	k.traces = append(k.traces, t)
+	if len(k.traces) > k.traceLimit {
+		k.traces = k.traces[len(k.traces)-k.traceLimit:]
+	}
+}
+
+// PluginStatuses 实现 sdk.AdminView。
+func (k *Kernel) PluginStatuses() []sdk.PluginStatus {
+	out := make([]sdk.PluginStatus, 0, len(k.reg.order))
+	for _, id := range k.reg.order {
+		rec := k.reg.records[id]
+		if rec == nil {
+			continue
+		}
+		_, hasManual := rec.plugin.(interface{ Manual() string })
+		out = append(out, sdk.PluginStatus{
+			ID:        id,
+			Name:      pluginName(rec.plugin),
+			HasManual: hasManual,
+			Enabled:   true,
+			Health:    k.getHealth(id),
+		})
+	}
+	return out
+}
+
+// Metrics 实现 sdk.AdminView。
+func (k *Kernel) Metrics() map[string]int64 { return k.metrics.Snapshot() }
+
+func (k *Kernel) setHealth(id string, h sdk.Health) {
+	k.healthMu.Lock()
+	k.health[id] = h
+	k.healthMu.Unlock()
+}
+
+func (k *Kernel) getHealth(id string) sdk.Health {
+	k.healthMu.Lock()
+	defer k.healthMu.Unlock()
+	return k.health[id]
+}
+
+// PluginManual 实现 sdk.AdminView。
+func (k *Kernel) PluginManual(id string) (manual string, ok bool) {
+	rec := k.reg.records[id]
+	if rec == nil {
+		return "", false
+	}
+	provider, ok := rec.plugin.(interface{ Manual() string })
+	if !ok {
+		return "", false
+	}
+	defer func() {
+		if recover() != nil {
+			manual, ok = "", false
+		}
+	}()
+	return provider.Manual(), true
+}
+
+// ToolManual 实现 sdk.AdminView。
+func (k *Kernel) ToolManual(name string) (string, bool) {
+	t, ok := k.tools.Get(name)
+	if !ok || t.Manual == "" {
+		return "", false
+	}
+	return t.Manual, true
+}
+
+// ToolSchema 实现 sdk.AdminView。
+func (k *Kernel) ToolSchema(name string) (json.RawMessage, bool) {
+	t, ok := k.tools.Get(name)
+	if !ok || len(t.Schema) == 0 {
+		return nil, false
+	}
+	return append(json.RawMessage(nil), t.Schema...), true
+}
+
+// RecentTraces 返回最近 limit 条 Trace，最新在前。
+func (k *Kernel) RecentTraces(limit int) []sdk.Trace {
+	k.traceMu.Lock()
+	defer k.traceMu.Unlock()
+	if limit <= 0 || limit > len(k.traces) {
+		limit = len(k.traces)
+	}
+	out := make([]sdk.Trace, 0, limit)
+	for i := len(k.traces) - 1; i >= len(k.traces)-limit; i-- {
+		out = append(out, k.traces[i])
+	}
+	return out
+}
+
+var _ sdk.AdminView = (*Kernel)(nil)
+
+func (k *Kernel) observe(ctx context.Context, o sdk.Observer, ev sdk.Event) {
+	defer func() {
+		if r := recover(); r != nil {
+			k.opts.Logger.Error("observer panic", "panic", r)
+		}
+	}()
+	o.Observe(ctx, ev)
+}
+
+// Start 按注册顺序启动插件、注册工具与 adapter，再启动 adapter。
+func (k *Kernel) Start(ctx context.Context) error {
+	k.controlMu.Lock()
+	defer k.controlMu.Unlock()
+	if k.started {
+		return nil
+	}
+	k.runner.reopen()
+	started := make([]string, 0, len(k.reg.order))
+	rollback := func() {
+		for i := len(started) - 1; i >= 0; i-- {
+			id := started[i]
+			_ = k.callStop(context.Background(), k.reg.records[id].plugin)
+		}
+		k.startedIDs = nil
+		k.started = false
+	}
+
+	for _, id := range k.reg.order {
+		rec := k.reg.records[id]
+		if err := k.callStart(ctx, rec.plugin); err != nil {
+			k.setHealth(id, sdk.Failed(err.Error()))
+			rollback()
+			return fmt.Errorf("start plugin %q: %w", id, err)
+		}
+		started = append(started, id)
+		k.setHealth(id, sdk.Healthy())
+	}
+
+	for _, id := range k.reg.order {
+		rec := k.reg.records[id]
+		if tp, ok := rec.plugin.(sdk.ToolProvider); ok {
+			for _, tool := range tp.Tools() {
+				if err := k.tools.Register(tool); err != nil {
+					rollback()
+					return fmt.Errorf("register tool for %q: %w", id, err)
+				}
+			}
+		}
+		if ap, ok := rec.plugin.(sdk.AdapterProvider); ok {
+			adapter := ap.Adapter()
+			if adapter == nil {
+				rollback()
+				return fmt.Errorf("plugin %q returned nil adapter", id)
+			}
+			if err := k.actions.RegisterAdapter(adapter); err != nil {
+				rollback()
+				return fmt.Errorf("register adapter for %q: %w", id, err)
+			}
+		}
+	}
+
+	if err := k.buildEngine(ctx); err != nil {
+		rollback()
+		return fmt.Errorf("build turn engine: %w", err)
+	}
+	if err := k.startAdapters(ctx); err != nil {
+		rollback()
+		return err
+	}
+	k.startedIDs = started
+	k.started = true
+	return nil
+}
+
+func (k *Kernel) startAdapters(ctx context.Context) error {
+	// 调度器使用独立生命周期：进程收到 SIGTERM 时先停止 adapter，再由 Stop 排空队列；
+	// 若直接继承 signal ctx，worker 会在 Stop 前退出并丢弃积压事件。
+	scheduler := NewScheduler(context.Background(), k.opts.SchedulerWorkers, k.opts.SchedulerBuffer, func(ctx context.Context, ev sdk.Event) error {
+		_, err := k.HandleEvent(ctx, ev)
+		return err
+	})
+	k.schedMu.Lock()
+	k.scheduler = scheduler
+	k.schedMu.Unlock()
+	for _, a := range k.actions.List() {
+		adapter := a
+		if err := adapter.Start(ctx, func(ctx context.Context, ev sdk.Event) {
+			k.submitEvent(ctx, ev)
+		}); err != nil {
+			return fmt.Errorf("start adapter %q: %w", adapter.ID(), err)
+		}
+		k.adapters = append(k.adapters, adapter)
+	}
+	return nil
+}
+
+func (k *Kernel) submitEvent(ctx context.Context, ev sdk.Event) {
+	k.schedMu.RLock()
+	scheduler := k.scheduler
+	k.schedMu.RUnlock()
+	if scheduler != nil {
+		if err := scheduler.Submit(ctx, ev); err != nil && err != ErrSchedulerClosed {
+			k.opts.Logger.Warn("event dropped", "conversation", ev.Conversation.ID, "error", err)
+		}
+	}
+}
+
+func (k *Kernel) stopAdapters(ctx context.Context) {
+	// 先排空调度器（回合仍可向 adapter 发送），再关闭 adapter，避免在途回复丢消息。
+	k.schedMu.Lock()
+	scheduler := k.scheduler
+	k.scheduler = nil
+	k.schedMu.Unlock()
+	if scheduler != nil {
+		_ = scheduler.Close(ctx)
+	}
+	for _, a := range k.adapters {
+		_ = a.Close()
+	}
+	k.adapters = nil
+}
+
+// Stop 先停 adapter/排空调度器，再逆序停止插件。可安全重复调用。
+func (k *Kernel) Stop(ctx context.Context) error {
+	k.controlMu.Lock()
+	defer k.controlMu.Unlock()
+
+	// 先取消子 agent 并等待其退出，避免排空阶段被长任务卡住。
+	k.runner.stop(ctx)
+	k.stopTimers()
+
+	// 先断开 adapter 并排空调度器；此时运行中的回合仍持有 turnMu 读锁。
+	k.stopAdapters(ctx)
+
+	// 等直接 HandleEvent 调用结束，再停插件，避免 Stop 与回合并发。
+	k.turnMu.Lock()
+	defer k.turnMu.Unlock()
+	ids := append([]string(nil), k.startedIDs...)
+	k.startedIDs = nil
+	k.started = false
+	err := k.stopIDs(ctx, ids)
+	k.engineMu.Lock()
+	k.engine = nil
+	k.observers = nil
+	k.engineMu.Unlock()
+	return err
+}
+
+func (k *Kernel) stopIDs(ctx context.Context, ids []string) error {
+	var firstErr error
+	for i := len(ids) - 1; i >= 0; i-- {
+		id := ids[i]
+		rec := k.reg.records[id]
+		if rec == nil {
+			continue
+		}
+		if err := k.callStop(ctx, rec.plugin); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("stop plugin %q: %w", id, err)
+			}
+			k.setHealth(id, sdk.Failed(err.Error()))
+			continue
+		}
+		k.setHealth(id, sdk.Healthy())
+	}
+	return firstErr
+}
+
+// Health 聚合插件健康状态。
+func (k *Kernel) Health(ctx context.Context) sdk.Health {
+	overall := sdk.Healthy()
+	for _, id := range k.reg.order {
+		h := k.callHealth(ctx, k.reg.records[id].plugin)
+		k.setHealth(id, h)
+		switch h.Status {
+		case sdk.HealthFailed:
+			overall = sdk.Health{Status: sdk.HealthFailed, Message: "plugin " + id + " failed", CheckedAt: k.opts.Clock.Now()}
+		case sdk.HealthDegraded:
+			if overall.Status == sdk.HealthOK {
+				overall = sdk.Health{Status: sdk.HealthDegraded, Message: "plugin " + id + " degraded", CheckedAt: k.opts.Clock.Now()}
+			}
+		}
+	}
+	return overall
+}
+
+// Plugins 返回插件状态快照。
+func (k *Kernel) Plugins() []PluginInfo {
+	out := make([]PluginInfo, 0, len(k.reg.order))
+	for _, id := range k.reg.order {
+		rec := k.reg.records[id]
+		if rec == nil {
+			continue
+		}
+		out = append(out, PluginInfo{
+			ID:     id,
+			Name:   pluginName(rec.plugin),
+			Health: k.getHealth(id),
+		})
+	}
+	return out
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time { return time.Now() }
+
+var _ sdk.Clock = realClock{}

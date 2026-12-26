@@ -1,0 +1,25 @@
+# 本地配置
+configs/config.yaml
+configs/config.yaml.bak
+configs/llm.local.yaml
+
+# 数据
+data/
+
+# Go
+.go/
+*.test
+*.out
+
+# IDE
+.idea/
+.vscode/
+
+MaiBot/
+
+# 测试临时产物
+.app-run-test-*/
+*.db
+
+# 本地构建缓存 / 审查产物
+.tmp/

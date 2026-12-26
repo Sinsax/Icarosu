@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "properties": {
+    "system_prompt": {"type": "string", "description": "完整系统提示词；填写后忽略下面的人格字段"},
+    "name": {"type": "string", "default": "小智"},
+    "nicknames": {"type": "array", "items": {"type": "string"}},
+    "personality": {"type": "string"},
+    "speaking_style": {"type": "string"},
+    "background": {"type": "string"}
+  },
+  "additionalProperties": true
+}
