@@ -61,7 +61,6 @@ func Build(deps Deps) []sdk.Plugin {
 		persona.NewWithConfig(deps.Persona),
 		renderer.New(),
 		attention.NewWithConfig(deps.Attention),
-		recent.New(),
 		replylog.NewWithConfig(deps.Logger),
 		summarizer.NewWithConfig(deps.Summarizer, deps.LLM, deps.Logger),
 		stylelearn.NewWithConfig(deps.Stylelearn, deps.LLM, deps.Logger),
@@ -72,7 +71,10 @@ func Build(deps Deps) []sdk.Plugin {
 		timeplugin.NewWithClock(deps.Clock),
 	}
 	if deps.Store != nil {
+		// tiered 已包含最近窗口与摘要；同时注册 recent 会产生重复上下文块。
 		plugins = append(plugins, tiered.NewWithStore(deps.Store, deps.Tiered, deps.LLM, deps.Logger))
+	} else {
+		plugins = append(plugins, recent.New())
 	}
 	if deps.Learn != nil {
 		plugins = append(plugins, learning.NewWithStore(deps.Learn, deps.Learning, deps.LLM, deps.Logger))

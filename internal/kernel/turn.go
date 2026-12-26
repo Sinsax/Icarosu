@@ -101,7 +101,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 	}()
 
 	for _, hook := range e.opts.Hooks {
-		if err := e.callHook(ctx, hook, true, turn); err != nil {
+		if err := e.callHook(ctx, hook, true, turn, sdk.TurnResult{}); err != nil {
 			trace.Errors = append(trace.Errors, sdk.TraceError{Stage: "hook.before", Code: string(sdk.ErrPluginPanic), Message: err.Error()})
 			decision := sdk.Decision{Kind: sdk.DecisionSilent, Reason: "hook_error"}
 			turn.Decision = decision
@@ -219,12 +219,13 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 }
 
 func (e *TurnEngine) finish(ctx context.Context, turn *sdk.Turn, decision sdk.Decision, err error) (sdk.TurnResult, error) {
+	res := sdk.TurnResult{TurnID: turn.ID, Decision: decision, Actions: turn.Actions, Trace: turn.Trace, Err: err}
 	for _, hook := range e.opts.Hooks {
-		if hookErr := e.callHook(ctx, hook, false, turn); hookErr != nil {
+		if hookErr := e.callHook(ctx, hook, false, turn, res); hookErr != nil {
 			turn.Trace.Errors = append(turn.Trace.Errors, sdk.TraceError{Stage: "hook.after", Code: string(sdk.ErrPluginPanic), Message: hookErr.Error()})
 		}
 	}
-	return sdk.TurnResult{TurnID: turn.ID, Decision: decision, Actions: turn.Actions, Trace: turn.Trace}, err
+	return res, err
 }
 
 func (e *TurnEngine) decide(ctx context.Context, turn *sdk.Turn) (sdk.Decision, error) {
@@ -483,7 +484,7 @@ func (e *TurnEngine) callProvider(ctx context.Context, p sdk.ContextProvider, tu
 	return p.Provide(c, turn)
 }
 
-func (e *TurnEngine) callHook(ctx context.Context, h sdk.TurnHook, before bool, turn *sdk.Turn) (err error) {
+func (e *TurnEngine) callHook(ctx context.Context, h sdk.TurnHook, before bool, turn *sdk.Turn, res sdk.TurnResult) (err error) {
 	c, cancel := context.WithTimeout(ctx, e.opts.Timeout)
 	defer cancel()
 	defer func() {
@@ -494,7 +495,7 @@ func (e *TurnEngine) callHook(ctx context.Context, h sdk.TurnHook, before bool, 
 	if before {
 		return h.BeforeTurn(c, turn)
 	}
-	return h.AfterTurn(c, turn, sdk.TurnResult{TurnID: turn.ID, Decision: turn.Decision, Actions: turn.Actions, Trace: turn.Trace})
+	return h.AfterTurn(c, turn, res)
 }
 
 func (e *TurnEngine) checkOutput(ctx context.Context, turn *sdk.Turn, reply string) error {

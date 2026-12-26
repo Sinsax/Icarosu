@@ -34,4 +34,5 @@ type TurnResult struct {
 	Decision Decision
 	Actions  []Action
 	Trace    *Trace
+	Err      error
 }

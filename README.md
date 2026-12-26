@@ -13,7 +13,7 @@ cp configs/llm.yaml configs/llm.local.yaml
 go run ./cmd/icarosu -config configs/config.yaml
 ```
 
-每行输入一条消息，回复直接写到 stdout；输入 EOF（Ctrl-D）后退出。
+每行输入一条消息，回复直接写到 stdout；输入 EOF（Ctrl-D）后退出。本地命令：`/help`、`/clear`（开始新会话并清空上下文）、`/exit`。
 
 需要接入 QQ（NapCat / Lagrange 等 OneBot v11 正向 WebSocket）时显式开启：
 

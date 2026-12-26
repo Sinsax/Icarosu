@@ -8,11 +8,15 @@ import (
 	"icarosu/internal/sdk"
 )
 
-const defaultLimit = 20
+const (
+	defaultLimit  = 20
+	assistantName = "助手"
+)
 
 type entry struct {
-	actor string
-	text  string
+	eventID sdk.EventID
+	actor   string
+	text    string
 }
 
 type Plugin struct {
@@ -35,14 +39,45 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 	if text == "" {
 		return
 	}
+	p.appendEntry(ev.Conversation.ID, entry{eventID: ev.ID, actor: ev.Actor.Name, text: text})
+}
+
+// BeforeTurn 实现 sdk.TurnHook；当前消息由 Observe 写入。
+func (p *Plugin) BeforeTurn(ctx context.Context, turn *sdk.Turn) error { return nil }
+
+// AfterTurn 把本回合成功发出的回复也写入最近窗口，形成完整对话上下文。
+func (p *Plugin) AfterTurn(ctx context.Context, turn *sdk.Turn, res sdk.TurnResult) error {
+	if res.Err != nil || turn == nil || len(turn.Actions) == 0 {
+		return nil
+	}
+	for _, action := range turn.Actions {
+		if action.Silent {
+			continue
+		}
+		var b strings.Builder
+		for _, part := range action.Parts {
+			if part.Type == sdk.PartText {
+				b.WriteString(part.Text)
+			}
+		}
+		text := strings.TrimSpace(b.String())
+		if text == "" {
+			continue
+		}
+		p.appendEntry(turn.Event.Conversation.ID, entry{actor: assistantName, text: text})
+	}
+	return nil
+}
+
+func (p *Plugin) appendEntry(conv sdk.ConversationID, e entry) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	list := p.byConv[ev.Conversation.ID]
-	list = append(list, entry{actor: ev.Actor.Name, text: text})
+	list := p.byConv[conv]
+	list = append(list, e)
 	if len(list) > p.limit {
 		list = list[len(list)-p.limit:]
 	}
-	p.byConv[ev.Conversation.ID] = list
+	p.byConv[conv] = list
 }
 
 func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBlock, error) {
@@ -53,17 +88,25 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 		return nil, nil
 	}
 	var lines []string
+	currentEvent := turn.Event.ID
 	for _, e := range list {
+		if e.eventID != "" && e.eventID == currentEvent {
+			// 当前用户消息会由内核作为 user message 追加，上下文块中不重复。
+			continue
+		}
 		name := e.actor
 		if name == "" {
 			name = "群友"
 		}
 		lines = append(lines, name+": "+e.text)
 	}
+	if len(lines) == 0 {
+		return nil, nil
+	}
 	return []sdk.ContextBlock{{
 		Source:   "memory.recent",
 		Role:     "system",
-		Content:  "最近群聊：\n" + strings.Join(lines, "\n"),
+		Content:  "最近对话：\n" + strings.Join(lines, "\n"),
 		Priority: 50,
 	}}, nil
 }
@@ -84,3 +127,4 @@ func eventText(ev sdk.Event) string {
 var _ sdk.Plugin = (*Plugin)(nil)
 var _ sdk.Observer = (*Plugin)(nil)
 var _ sdk.ContextProvider = (*Plugin)(nil)
+var _ sdk.TurnHook = (*Plugin)(nil)

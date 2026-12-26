@@ -11,6 +11,7 @@ import (
 	"icarosu/bundles/standard"
 	"icarosu/internal/kernel"
 	"icarosu/internal/plugins/adapter/local"
+	"icarosu/internal/sdk"
 	"icarosu/internal/sdk/testkit"
 )
 
@@ -65,5 +66,69 @@ func TestLocalEventIsAddressed(t *testing.T) {
 	}
 	if p.Adapter().ID() != "local" {
 		t.Fatalf("adapter id should be local, got %q", p.Adapter().ID())
+	}
+}
+
+func TestLocalMultiTurnKeepsHistory(t *testing.T) {
+	llm := &testkit.FakeLLM{Reply: "本地回复"}
+	var out bytes.Buffer
+	p := local.NewWithIO(strings.NewReader("第一句\n第二句\n"), &out, nil)
+	k := kernel.New(kernel.Options{LLM: llm})
+	if err := k.Register(append(standard.Plugins(), p)...); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if err := k.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("local loop did not finish input")
+	}
+	if err := k.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if llm.Calls != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", llm.Calls)
+	}
+	if len(llm.Messages) != 2 {
+		t.Fatalf("expected 2 message snapshots, got %d", len(llm.Messages))
+	}
+	second := llm.Messages[1]
+	var history string
+	for _, msg := range second {
+		if msg.Role == "system" {
+			history += msg.Content + "\n"
+		}
+	}
+	if !strings.Contains(history, "本地用户: 第一句") || !strings.Contains(history, "助手: 本地回复") {
+		t.Fatalf("second turn should see previous user and assistant messages, got %q", history)
+	}
+	last := second[len(second)-1]
+	if last.Role != "user" || last.Content != "第二句" {
+		t.Fatalf("unexpected final user message: %+v", last)
+	}
+}
+
+func TestLocalCommandsAndClear(t *testing.T) {
+	var out bytes.Buffer
+	p := local.NewWithIO(strings.NewReader("/help\n/clear\n/exit\n"), &out, nil)
+	if err := p.Adapter().Start(context.Background(), func(ctx context.Context, ev sdk.Event) {}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case <-p.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("local loop did not exit on /exit")
+	}
+	got := out.String()
+	if !strings.Contains(got, "本地命令") {
+		t.Fatalf("missing help output: %q", got)
+	}
+	if !strings.Contains(got, "已清空当前会话上下文") {
+		t.Fatalf("missing clear output: %q", got)
+	}
+	if id := p.Event("hi").Conversation.ID; id == local.ConvID {
+		t.Fatalf("clear should switch to a new conversation id, got %q", id)
 	}
 }

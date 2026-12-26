@@ -273,6 +273,7 @@ func (k *Kernel) HandleEvent(ctx context.Context, ev sdk.Event) (sdk.TurnResult,
 	res, err := engine.Run(ctx, ev)
 	if err != nil {
 		k.metrics.TurnErrors.Add(1)
+		k.opts.Logger.Warn("turn failed", "event", ev.ID, "conversation", ev.Conversation.ID, "error", err)
 	}
 	if res.Trace != nil {
 		k.addTrace(*res.Trace)

@@ -31,12 +31,14 @@ type Plugin struct {
 	out    io.Writer
 	logger *slog.Logger
 
-	mu     sync.Mutex
-	emit   sdk.EmitFunc
-	outMu  sync.Mutex
-	closed bool
-	done   chan struct{}
-	seq    atomic.Uint64
+	mu       sync.Mutex
+	emit     sdk.EmitFunc
+	outMu    sync.Mutex
+	closed   bool
+	done     chan struct{}
+	doneOnce sync.Once
+	seq      atomic.Uint64
+	convGen  atomic.Uint64
 }
 
 // New 使用标准输入输出创建本地适配器。
@@ -84,7 +86,7 @@ func (p *Plugin) Start(ctx context.Context, emit sdk.EmitFunc) error {
 }
 
 func (p *Plugin) readLoop(ctx context.Context) {
-	defer close(p.done)
+	defer p.finish()
 	scanner := bufio.NewScanner(p.in)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	for scanner.Scan() {
@@ -98,6 +100,12 @@ func (p *Plugin) readLoop(ctx context.Context) {
 		p.mu.Lock()
 		emit := p.emit
 		p.mu.Unlock()
+		if p.handleCommand(line) {
+			if p.isClosed() {
+				return
+			}
+			continue
+		}
 		if emit == nil {
 			continue
 		}
@@ -106,6 +114,39 @@ func (p *Plugin) readLoop(ctx context.Context) {
 	if err := scanner.Err(); err != nil {
 		p.logger.Debug("local adapter read ended", "error", err)
 	}
+}
+
+// handleCommand 处理本地交互命令；返回 true 表示已消费该行。
+func (p *Plugin) handleCommand(line string) bool {
+	switch strings.TrimSpace(line) {
+	case "/exit", "/quit":
+		_ = p.Close()
+		return true
+	case "/help":
+		p.writeOutput("本地命令：\n/help 显示帮助\n/clear 清空当前会话上下文\n/exit 退出")
+		return true
+	case "/clear":
+		p.convGen.Add(1)
+		p.writeOutput("已清空当前会话上下文，开始新会话")
+		return true
+	default:
+		return false
+	}
+}
+
+// ConversationID 返回当前本地会话 ID；/clear 后切换到新的会话以隔离上下文。
+func (p *Plugin) ConversationID() sdk.ConversationID {
+	gen := p.convGen.Load()
+	if gen == 0 {
+		return ConvID
+	}
+	return sdk.ConversationID(fmt.Sprintf("%s:%d", ConvID, gen))
+}
+
+func (p *Plugin) writeOutput(text string) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	_, _ = fmt.Fprintln(p.out, text)
 }
 
 // Event 构造一条本地用户消息事件。
@@ -117,7 +158,7 @@ func (p *Plugin) Event(text string) sdk.Event {
 		OccurredAt: time.Now(),
 		Source:     sdk.SourceRef{AdapterID: AdapterID, Platform: "local"},
 		Conversation: sdk.Conversation{
-			ID:        ConvID,
+			ID:        p.ConversationID(),
 			AdapterID: AdapterID,
 			Kind:      "local",
 			Title:     "本地",
@@ -150,11 +191,17 @@ func (p *Plugin) Send(ctx context.Context, action sdk.Action) error {
 
 func (p *Plugin) Capabilities() []string { return []string{"text"} }
 
+// Close 关闭本地输入循环并唤醒等待 Done 的调用方。
 func (p *Plugin) Close() error {
 	p.mu.Lock()
 	p.closed = true
 	p.mu.Unlock()
+	p.finish()
 	return nil
+}
+
+func (p *Plugin) finish() {
+	p.doneOnce.Do(func() { close(p.done) })
 }
 
 func (p *Plugin) isClosed() bool {

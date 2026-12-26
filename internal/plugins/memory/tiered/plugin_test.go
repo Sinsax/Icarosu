@@ -2,6 +2,7 @@ package tiered_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -94,6 +95,7 @@ func TestObserveAndProvideRecent(t *testing.T) {
 	p := tiered.NewWithStore(nil, tiered.Config{RecentMax: 3, ArchiveEnabled: false}, nil, nil)
 	for i := 0; i < 5; i++ {
 		p.(sdk.Observer).Observe(context.Background(), sdk.Event{
+			ID:           sdk.EventID(fmt.Sprintf("e%d", i)),
 			Kind:         "message.created",
 			Conversation: sdk.Conversation{ID: "qq:group:1"},
 			Actor:        sdk.Actor{Name: "小明"},
@@ -101,13 +103,40 @@ func TestObserveAndProvideRecent(t *testing.T) {
 		})
 	}
 	blocks, err := p.(sdk.ContextProvider).Provide(context.Background(), &sdk.Turn{
-		Event: sdk.Event{Conversation: sdk.Conversation{ID: "qq:group:1"}},
+		Event: sdk.Event{ID: "e4", Conversation: sdk.Conversation{ID: "qq:group:1"}},
 	})
 	if err != nil {
 		t.Fatalf("Provide: %v", err)
 	}
-	if len(blocks) != 1 || strings.Count(blocks[0].Content, "小明: 消息") != 3 {
-		t.Fatalf("expected 3 recent entries, got %+v", blocks)
+	if len(blocks) != 1 || strings.Count(blocks[0].Content, "小明: 消息") != 2 {
+		t.Fatalf("expected 2 previous recent entries (current skipped), got %+v", blocks)
+	}
+}
+
+func TestAfterTurnRecordsAssistantReply(t *testing.T) {
+	p := tiered.NewWithStore(nil, tiered.Config{RecentMax: 5, ArchiveEnabled: false}, nil, nil)
+	conv := sdk.Conversation{ID: "local:main", Kind: "local"}
+	p.(sdk.Observer).Observe(context.Background(), sdk.Event{
+		ID:           "e1",
+		Kind:         "message.created",
+		Conversation: conv,
+		Actor:        sdk.Actor{Name: "本地用户"},
+		Parts:        []sdk.Part{{Type: sdk.PartText, Text: "你好"}},
+	})
+	if err := p.(sdk.TurnHook).AfterTurn(context.Background(), &sdk.Turn{
+		Event:   sdk.Event{ID: "e1", Conversation: conv},
+		Actions: []sdk.Action{{Parts: []sdk.Part{{Type: sdk.PartText, Text: "你好呀"}}}},
+	}, sdk.TurnResult{}); err != nil {
+		t.Fatalf("AfterTurn: %v", err)
+	}
+	blocks, err := p.(sdk.ContextProvider).Provide(context.Background(), &sdk.Turn{
+		Event: sdk.Event{ID: "e2", Conversation: conv},
+	})
+	if err != nil {
+		t.Fatalf("Provide: %v", err)
+	}
+	if len(blocks) != 1 || !strings.Contains(blocks[0].Content, "本地用户: 你好") || !strings.Contains(blocks[0].Content, "助手: 你好呀") {
+		t.Fatalf("expected user and assistant history, got %+v", blocks)
 	}
 }
 

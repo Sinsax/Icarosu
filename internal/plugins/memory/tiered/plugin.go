@@ -41,9 +41,12 @@ func defaultConfig() Config {
 }
 
 type entry struct {
-	actor string
-	text  string
+	eventID sdk.EventID
+	actor   string
+	text    string
 }
+
+const assistantName = "助手"
 
 type Plugin struct {
 	store  Store
@@ -103,7 +106,7 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 		return
 	}
 	conv := ev.Conversation.ID
-	e := entry{actor: ev.Actor.Name, text: text}
+	e := entry{eventID: ev.ID, actor: ev.Actor.Name, text: text}
 
 	p.mu.Lock()
 	list := append(p.recent[conv], e)
@@ -136,6 +139,55 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 			p.logger.Debug("archive memory failed", "conversation", conv, "error", err)
 		}
 	}
+}
+
+// BeforeTurn 实现 sdk.TurnHook；当前消息由 Observe 写入。
+func (p *Plugin) BeforeTurn(ctx context.Context, turn *sdk.Turn) error { return nil }
+
+// AfterTurn 把本回合成功发出的回复追加到最近窗口，形成完整对话上下文。
+func (p *Plugin) AfterTurn(ctx context.Context, turn *sdk.Turn, res sdk.TurnResult) error {
+	if res.Err != nil || turn == nil || len(turn.Actions) == 0 {
+		return nil
+	}
+	conv := turn.Event.Conversation.ID
+	for _, action := range turn.Actions {
+		if action.Silent {
+			continue
+		}
+		var b strings.Builder
+		for _, part := range action.Parts {
+			if part.Type == sdk.PartText {
+				b.WriteString(part.Text)
+			}
+		}
+		text := strings.TrimSpace(b.String())
+		if text == "" {
+			continue
+		}
+		e := entry{actor: assistantName, text: text}
+		p.mu.Lock()
+		list := append(p.recent[conv], e)
+		if len(list) > p.cfg.RecentMax {
+			overflow := len(list) - p.cfg.RecentMax
+			p.pending[conv] = append(p.pending[conv], list[:overflow]...)
+			list = list[overflow:]
+		}
+		p.recent[conv] = list
+		p.mu.Unlock()
+		if p.store != nil && p.cfg.ArchiveEnabled {
+			if _, err := p.store.SaveMemoryItem(store.MemoryItemRecord{
+				Scope:      string(conv),
+				Kind:       "event",
+				Content:    assistantName + ": " + text,
+				Source:     "assistant",
+				Confidence: 0.6,
+				Strength:   1,
+			}); err != nil {
+				p.logger.Debug("archive assistant memory failed", "conversation", conv, "error", err)
+			}
+		}
+	}
+	return nil
 }
 
 func (p *Plugin) summarize(conv sdk.ConversationID, pending []entry) {
@@ -206,15 +258,22 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 	}
 	if len(recent) > 0 {
 		lines := make([]string, 0, len(recent))
+		currentEvent := turn.Event.ID
 		for _, e := range recent {
+			if e.eventID != "" && e.eventID == currentEvent {
+				// 当前用户消息会由内核作为 user message 追加，上下文块中不重复。
+				continue
+			}
 			lines = append(lines, actorName(e.actor)+": "+e.text)
 		}
-		blocks = append(blocks, sdk.ContextBlock{
-			Source:   "memory.recent",
-			Role:     "system",
-			Content:  "最近群聊：\n" + strings.Join(lines, "\n"),
-			Priority: 50,
-		})
+		if len(lines) > 0 {
+			blocks = append(blocks, sdk.ContextBlock{
+				Source:   "memory.recent",
+				Role:     "system",
+				Content:  "最近对话：\n" + strings.Join(lines, "\n"),
+				Priority: 50,
+			})
+		}
 	}
 	return blocks, nil
 }

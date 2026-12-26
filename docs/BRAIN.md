@@ -120,11 +120,11 @@ type Responder interface {
 
 | 插件 | 实现接口 | 说明 |
 |---|---|---|
-| `adapter.local` | `AdapterProvider`（`Start/Stop`） | **默认**本地直接循环：stdin 每行一条消息，回复写 stdout |
+| `adapter.local` | `AdapterProvider`（`Start/Stop`） | **默认**本地直接循环：stdin 每行一条消息，回复写 stdout；支持 `/help`、`/clear`、`/exit` |
 | `adapter.onebot` | `AdapterProvider`（`Start/Stop`） | 可选 OneBot v11 接入（`-onebot`），提供 `MemberDirectory`，客户端内嵌在 adapter 包内 |
 | `persona.default` | `ContextProvider`（Priority 100 / Budget 500） | 人格提示词：`system_prompt` 优先，否则由结构化人格字段拼出 |
-| `memory.recent` | `ContextProvider` + `Observer` | 最近消息窗口 |
-| `memory.tiered` | `ContextProvider` + `Observer` + `ToolProvider` | 分层记忆、`memory_recall`/`memory_save` |
+| `memory.recent` | `ContextProvider` + `Observer` + `TurnHook` | 最近消息窗口（含助手回复；无 Store 时作为 tiered 的回退） |
+| `memory.tiered` | `ContextProvider` + `Observer` + `TurnHook` + `ToolProvider` | 分层记忆、`memory_recall`/`memory_save` |
 | `reflection.learning` | `ContextProvider` + `Observer` + `ToolProvider` | 学习条目、`learning_teach`/`learning_review` |
 | `drive.emotion` | `ContextProvider` + `Observer` + `ToolSelector` + `ToolProvider` | 快慢轨情绪（慢轨用 `Runner.Go`）、`emotion_set` |
 | `drive.attention` | `Decider` | 私聊/@/关键词/随机/`agent.result` |
@@ -144,4 +144,4 @@ type Responder interface {
 - 装配顺序：`k := kernel.New(...)` → `deps.Runner, deps.Agent, deps.Emitter = k.Runner(), k.Agent(), k.Emitter()` → `standard.Build(deps)` → `k.Register(...)` → `k.Start(ctx)`。
 - 适配器：`cmd/icarosu` 默认装配 `adapter.local`（本地直接循环，无需 OneBot/QQ 配置）；只有 `-onebot` 才装配 `adapter.onebot`。`standard.Build` 不包含任何 adapter。
 - 关闭插件 = 启动时不注册；不做运行时启停/热重载。
-- 本地直接循环：`local.New(log)` 从 stdin 读一行 → `local:main` 会话的 `message.created`（提及自身、管理员）→ 正常回合 → 回复写回 stdout；EOF 后进程退出。
+- 本地直接循环：`local.New(log)` 从 stdin 读一行 → `local:main` 会话的 `message.created`（本地用户、管理员）→ 正常回合 → 回复写回 stdout；`/clear` 切换到新的会话 ID 以清空上下文，`/exit` 退出；EOF 后进程退出。
