@@ -13,7 +13,7 @@ import (
 )
 
 var (
-	coreTopLevelKeys      = map[string]bool{"version": true, "providers_file": true, "plugins_dir": true, "log": true, "store": true, "queue": true, "plugins": true}
+	coreTopLevelKeys      = map[string]bool{"version": true, "providers_file": true, "plugins_dir": true, "log": true, "store": true, "queue": true, "context": true, "plugins": true}
 	providersTopLevelKeys = map[string]bool{"providers": true, "llm": true, "vlm": true}
 )
 
@@ -53,6 +53,7 @@ func Load(path string) (*Config, error) {
 		Log:           def.Log,
 		Store:         def.Store,
 		Queue:         def.Queue,
+		Context:       def.Context,
 	}
 	if err := decodeStrict(data, &raw, path); err != nil {
 		return nil, err
@@ -64,6 +65,7 @@ func Load(path string) (*Config, error) {
 		Log:           raw.Log,
 		Store:         raw.Store,
 		Queue:         raw.Queue,
+		Context:       raw.Context,
 		Plugins:       raw.Plugins,
 		External:      map[string]yaml.Node{},
 	}
@@ -98,6 +100,7 @@ type coreFile struct {
 	Log           LogConfig            `yaml:"log"`
 	Store         StoreConfig          `yaml:"store"`
 	Queue         QueueConfig          `yaml:"queue"`
+	Context       ContextConfig        `yaml:"context"`
 	Plugins       map[string]yaml.Node `yaml:"plugins"`
 }
 
@@ -225,6 +228,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Queue.Buffer <= 0 {
 		return fmt.Errorf("queue.buffer must be > 0")
+	}
+	if c.Context.MaxTokens <= 0 {
+		return fmt.Errorf("context.max_tokens must be > 0")
 	}
 	if c.Store.DSN != "" {
 		if c.Store.Driver == "" {

@@ -56,6 +56,14 @@ th{color:var(--muted);font-weight:500;font-size:.78rem}
 .log-line:last-child{border-bottom:0}
 .log-line .lv{font-weight:600;margin-right:.4rem}
 .lv-debug{color:var(--muted)}.lv-info{color:var(--ok)}.lv-warn{color:var(--warn)}.lv-error{color:var(--err)}
+.debug-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:.6rem;margin-top:.6rem}
+.trace-list{display:flex;flex-direction:column;gap:.6rem}
+.trace-card{border:1px solid var(--border);border-radius:8px;background:var(--bg);padding:.65rem .75rem}
+.trace-card summary{cursor:pointer;color:var(--text);font-size:.85rem;font-weight:600}
+.trace-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:.5rem;margin-top:.6rem}
+.trace-item{border:1px solid var(--border);border-radius:6px;padding:.4rem .5rem;background:var(--panel);min-width:0}
+.trace-item .k{color:var(--muted);font-size:.72rem;margin-bottom:.15rem}
+.trace-item .v{font-family:var(--mono);font-size:.76rem;white-space:pre-wrap;word-break:break-word}
 #toast{position:fixed;right:1rem;bottom:1rem;display:flex;flex-direction:column;gap:.4rem;z-index:10}
 #toast div{background:var(--panel);border:1px solid var(--border);border-left:4px solid var(--accent);padding:.5rem .75rem;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.15);max-width:360px;font-size:.85rem}
 #toast div.err{border-left-color:var(--err)}
@@ -121,6 +129,32 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem}
   </section>
 
   <section>
+    <h2>认知调试 <span class="sub">只读查看情绪、工作区与学习条目</span></h2>
+    <div class="row">
+      <input id="cognitiveConversation" class="grow" placeholder="conversation_id，例如 qq:group:12345" style="min-width:220px">
+      <button id="emotionLoad">查询情绪</button>
+      <button id="workingLoad" class="secondary">查询工作区</button>
+    </div>
+    <div class="row" style="margin-top:.55rem">
+      <input id="learningScope" placeholder="scope（可留空跨会话）" style="width:220px">
+      <select id="learningStatus">
+        <option value="">全部状态</option>
+        <option value="candidate">candidate</option>
+        <option value="active">active</option>
+        <option value="pinned">pinned</option>
+        <option value="archived">archived</option>
+      </select>
+      <input id="learningLimit" type="number" min="1" max="200" value="50" style="width:90px" title="条数">
+      <button id="learningLoad" class="secondary">查询学习条目</button>
+    </div>
+    <div class="debug-grid">
+      <div><h3 class="muted">情绪 PAD</h3><pre id="emotionResult">尚未查询</pre></div>
+      <div><h3 class="muted">WorkingSet</h3><pre id="workingResult">尚未查询</pre></div>
+      <div><h3 class="muted">Learning</h3><pre id="learningResult">尚未查询</pre></div>
+    </div>
+  </section>
+
+  <section>
     <h2>工具 Schema</h2>
     <div class="row">
       <input id="toolName" placeholder="工具名，例如 time_now" style="width:260px">
@@ -130,8 +164,12 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem}
   </section>
 
   <section>
-    <h2>最近 Trace</h2>
-    <pre id="traces">加载中…</pre>
+    <h2>最近 Trace <span class="sub">认知快照、工具选择与回合结果</span></h2>
+    <div id="traceCards" class="trace-list">加载中…</div>
+    <details style="margin-top:.6rem">
+      <summary>原始 JSON</summary>
+      <pre id="traces" style="margin-top:.45rem">加载中…</pre>
+    </details>
   </section>
 </main>
 <div id="toast"></div>
@@ -152,6 +190,9 @@ $('logReload').onclick = () => loadLogs();
 ['logLevel','logModule','logSearch','logLimit'].forEach((id) => {
   $(id).addEventListener('change', () => loadLogs());
 });
+$('emotionLoad').onclick = () => loadEmotion();
+$('workingLoad').onclick = () => loadWorkingSet();
+$('learningLoad').onclick = () => loadLearning();
 
 function toast(msg, kind) {
   const el = document.createElement('div');
@@ -198,18 +239,19 @@ function statePill(st) {
 function renderOverview(status) {
   const h = status.health || {};
   const metrics = status.metrics || {};
+  const healthClass = h.Status === 'ok' ? 'ok' : (h.Status === 'degraded' ? 'warn' : 'err');
   const cards = [
-    ['整体健康', `<span class="pill ${h.Status === 'ok' ? 'ok' : (h.Status === 'degraded' ? 'warn' : 'err')}">${esc(h.Status || '-')}</span>`],
-    ['模块', status.modules ? status.modules.length : 0],
-    ['插件', status.plugins ? status.plugins.length : 0],
-    ['适配器', (status.adapters || []).map((a) => `${a.id}: ${a.state}`).join('，') || '无'],
-    ['回合总数', metrics.turns_total || 0],
-    ['事件总数', metrics.events_total || 0],
-    ['LLM 请求', metrics.llm_requests_total || 0],
-    ['日志条数', status.logs || 0],
-    ['Trace 条数', status.traces || 0],
+    {label: '整体健康', value: `<span class="pill ${healthClass}">${esc(h.Status || '-')}</span>`, trustedHTML: true},
+    {label: '模块', value: status.modules ? status.modules.length : 0},
+    {label: '插件', value: status.plugins ? status.plugins.length : 0},
+    {label: '适配器', value: (status.adapters || []).map((a) => `${a.id}: ${a.state}`).join('，') || '无'},
+    {label: '回合总数', value: metrics.turns_total || 0},
+    {label: '事件总数', value: metrics.events_total || 0},
+    {label: 'LLM 请求', value: metrics.llm_requests_total || 0},
+    {label: '日志条数', value: status.logs || 0},
+    {label: 'Trace 条数', value: status.traces || 0},
   ];
-  $('overview').innerHTML = cards.map(([k, v]) => `<div class="card"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`).join('');
+  $('overview').innerHTML = cards.map((card) => `<div class="card"><div class="k">${esc(card.label)}</div><div class="v">${card.trustedHTML ? card.value : esc(card.value)}</div></div>`).join('');
   $('updatedAt').textContent = '更新于 ' + new Date().toLocaleTimeString();
 }
 function renderAdapters(adapters) {
@@ -330,6 +372,116 @@ function renderPlugins(plugins) {
   </tr>`).join('');
   $('plugins').querySelector('tbody').innerHTML = rows || '<tr><td colspan="5" class="muted">暂无插件</td></tr>';
 }
+function showJSONResult(id, value) {
+  $(id).textContent = JSON.stringify(value == null ? null : value, null, 2);
+}
+async function loadEmotion() {
+  const conversationID = $('cognitiveConversation').value.trim();
+  if (!conversationID) {
+    toast('请输入 conversation ID', 'err');
+    return;
+  }
+  const q = new URLSearchParams({conversation_id: conversationID});
+  try {
+    showJSONResult('emotionResult', await api('/api/emotion?' + q.toString()));
+  } catch (e) {
+    $('emotionResult').textContent = '加载失败：' + e.message;
+  }
+}
+async function loadWorkingSet() {
+  const conversationID = $('cognitiveConversation').value.trim();
+  if (!conversationID) {
+    toast('请输入 conversation ID', 'err');
+    return;
+  }
+  const q = new URLSearchParams({conversation_id: conversationID});
+  try {
+    showJSONResult('workingResult', await api('/api/memory/working?' + q.toString()));
+  } catch (e) {
+    $('workingResult').textContent = '加载失败：' + e.message;
+  }
+}
+async function loadLearning() {
+  const q = new URLSearchParams();
+  const scope = $('learningScope').value.trim();
+  if (scope) q.set('scope', scope);
+  if ($('learningStatus').value) q.set('status', $('learningStatus').value);
+  q.set('limit', $('learningLimit').value || '50');
+  try {
+    showJSONResult('learningResult', await api('/api/learning?' + q.toString()));
+  } catch (e) {
+    $('learningResult').textContent = '加载失败：' + e.message;
+  }
+}
+function traceValue(value) {
+  if (value === null || value === undefined || value === '') return '-';
+  if (typeof value === 'object') return JSON.stringify(value, null, 2);
+  return String(value);
+}
+function appendTraceItem(host, label, value) {
+  const item = document.createElement('div');
+  item.className = 'trace-item';
+  const key = document.createElement('div');
+  key.className = 'k';
+  key.textContent = label;
+  const val = document.createElement('div');
+  val.className = 'v';
+  val.textContent = traceValue(value);
+  item.appendChild(key);
+  item.appendChild(val);
+  host.appendChild(item);
+}
+function appendEmotionTrace(host, label, state) {
+  let value = null;
+  if (state) {
+    value = ['Valence', 'Arousal', 'Dominance', 'Intensity', 'Label']
+      .map((field) => `${field}: ${traceValue(state[field])}`)
+      .join('\n');
+  }
+  appendTraceItem(host, label, value);
+}
+function renderTraces(traces) {
+  const list = Array.isArray(traces) ? traces : [];
+  const host = $('traceCards');
+  host.replaceChildren();
+  if (list.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.textContent = '暂无 Trace';
+    host.appendChild(empty);
+    return;
+  }
+  list.forEach((trace, index) => {
+    const card = document.createElement('details');
+    card.className = 'trace-card';
+    const summary = document.createElement('summary');
+    summary.textContent = `${trace.TurnID || ('trace-' + (index + 1))}${trace.ConversationID ? ' · ' + trace.ConversationID : ''}`;
+    card.appendChild(summary);
+    const grid = document.createElement('div');
+    grid.className = 'trace-grid';
+    appendTraceItem(grid, 'Tier', trace.Tier);
+    appendTraceItem(grid, 'WorkingSummaryTokens', trace.WorkingSummaryTokens);
+    appendTraceItem(grid, 'WorkingRecentTokens', trace.WorkingRecentTokens);
+    appendEmotionTrace(grid, 'EmotionBefore', trace.EmotionBefore);
+    appendEmotionTrace(grid, 'EmotionAfter', trace.EmotionAfter);
+    const selection = trace.ToolSelection || null;
+    appendTraceItem(grid, 'ToolSelection.Selector', selection ? selection.Selector : null);
+    appendTraceItem(grid, 'ToolSelection.Kept', selection ? selection.Kept : null);
+    appendTraceItem(grid, 'ToolSelection.Dropped', selection ? selection.Dropped : null);
+    appendTraceItem(grid, 'ToolSelection.Reasons', selection ? selection.Reasons : null);
+    appendTraceItem(grid, 'ToolSelection.RankingReasons', selection ? selection.RankingReasons : null);
+    appendTraceItem(grid, 'ToolSelection.Limit', selection ? selection.Limit : null);
+    appendTraceItem(grid, 'ToolSelection.Fallback', selection ? selection.Fallback : null);
+    appendTraceItem(grid, 'RecalledMemoryIDs', trace.RecalledMemoryIDs);
+    appendTraceItem(grid, 'Decision', trace.Decision);
+    appendTraceItem(grid, 'Tools', trace.Tools);
+    appendTraceItem(grid, 'LLM', trace.LLM);
+    appendTraceItem(grid, 'Actions', trace.Actions);
+    appendTraceItem(grid, 'Errors', trace.Errors);
+    card.appendChild(grid);
+    host.appendChild(card);
+  });
+}
 async function loadLogs() {
   const q = new URLSearchParams();
   q.set('limit', $('logLimit').value || '200');
@@ -344,9 +496,10 @@ async function loadLogs() {
       return;
     }
     $('logs').innerHTML = logs.map((e) => {
-      const lv = (e.level || 'info').toLowerCase();
+      const rawLevel = String(e.level || 'info').toLowerCase();
+      const lv = ['debug', 'info', 'warn', 'error'].includes(rawLevel) ? rawLevel : 'info';
       const text = e.line || e.message || '';
-      return `<div class="log-line"><span class="lv lv-${esc(lv)}">${esc(lv.toUpperCase())}</span>${esc(text)}</div>`;
+      return `<div class="log-line"><span class="lv lv-${lv}">${lv.toUpperCase()}</span>${esc(text)}</div>`;
     }).join('');
     const box = $('logs');
     box.scrollTop = box.scrollHeight;
@@ -376,6 +529,7 @@ async function refreshAll() {
     renderAdapters(status.adapters);
     renderPlugins(status.plugins);
     const traces = await api('/api/traces?limit=20');
+    renderTraces(traces);
     $('traces').textContent = JSON.stringify(traces, null, 2);
     await loadLogs();
   } catch (e) {

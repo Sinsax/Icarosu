@@ -1,9 +1,8 @@
-> **历史设计稿**：原“旧 cmd/bot 不改”的表述已过时——旧 runtime 已删除；当前实现见 [BRAIN.md](BRAIN.md)。
-
 # 学习能力、情绪与分层记忆计划书
 
-- 状态：方案稿（未实现）
-- 适用范围：`cmd/icarosu` 新微内核 runtime；旧 `cmd/bot` 不改
+- 状态：已完成——**Phase 0–5 全部完成并通过最终验收**
+- 适用范围：`cmd/icarosu` 微内核 runtime（Kernel + SDK + 标准插件包）
+- 当前落地契约见 [BRAIN.md](BRAIN.md)，逐阶段审查记录见 [REVIEW-LEARNING-EMOTION.md](REVIEW-LEARNING-EMOTION.md)
 - 目标：让“学习、情绪、短期/长期记忆”成为第一方插件能力，并保持微内核/插件架构一致
 
 ## 1. 目标
@@ -37,15 +36,15 @@
 
 ## 2. 非目标
 
-- 不替换旧 `cmd/bot` 流水线
+- 不恢复已删除的旧 runtime 或历史 `cmd/bot` 流水线
 - 不做第三方进程外插件、WASM、MCP
 - 第一阶段不引入 embedding/向量库
 - 不让情绪改变治理策略、权限或安全边界
 - 不把“聊天窗口显示的全部消息”直接塞进模型上下文
 
-## 3. 现状与问题
+## 3. 改造起点与当前进度
 
-当前新标准包中：
+改造前的标准包存在以下问题：
 
 - `memory.recent`：只保存最近 20 条，无摘要、无长期归档
 - `reflection.summarizer`：独立维护 50 条阈值和 summary，与 recent 是两套窗口
@@ -54,6 +53,18 @@
 - `TurnEngine.generate` 总是把所有工具交给 LLM，没有情绪/技能驱动的工具选择
 
 因此直接叠加会导致窗口重复、摘要重复、学习双写、工具不可控。
+
+Phase 0–5 已落地基础契约、持久化、分层记忆、统一学习闭环、情绪/工具选择联动、Admin/WebUI 调试面与发布收口：
+
+- `sdk.Turn` 已增加 `Working`、`Emotion`、`Learning` 快照；对应的三类 Provider 在注册阶段按单例检查。
+- Kernel 已按 `BeforeTurn → 三类快照 → ContextProviders → Policies → Decider → ToolSelector/LLM → OutputPolicy → Renderer → AfterTurn` 执行，并在 Trace 中记录认知快照、token 估算和工具选择。
+- `toolRegistry` 选择阶段统一保留 `critical` 工具、应用全局 cap、保持稳定顺序，并把 selector 漏掉的 critical 工具补回；selector 失败时 fail-open。
+- Store 已升级到 schema v7，具备 `memory_items`、`learning_items`、`conversation_messages`、`conversation_states`、`tool_usage`、`emotion_states` 及对应 repo。
+- `memory.tiered` 已完成 Phase 1：原始消息、滚动摘要、重启重建、显式 LongTerm 召回与反馈、热工具/热记忆、TTL、话题过滤、导出/受保护压缩和优雅 Stop 均已落地。
+- `reflection.learning` 已完成 Phase 2：统一 `learning_items` 生命周期、采样抽取与敏感/污染防护、成功/失败强化与自动归档、candidate 技能的 ToolHints 工具链验证晋升、`LearningProvider` / `ContextProvider` 注入，以及标准包在有学习 Store 时去除 `stylelearn`/`jargonlearn` 双写。
+- `drive.emotion` 已完成 Phase 3：每会话 PAD 状态懒加载并持久化到 `emotion_states`，支持衰减、增益、`debug_volatile`/稳定档与 `max_delta`；实现 `EmotionProvider`、`BeforeTurn`/`AfterTurn`、Trace `EmotionBefore`/`EmotionAfter`、高优先级情绪风格块，以及由情绪 tags/亲和度、学习 `ToolHints`、热工具共同驱动的统一 `ToolSelector`/`ToolSelectionReasons`。召回反馈另以情绪强度调节 memory salience。
+- `interface.webui` / `interface.admin` 已完成 Phase 4：提供认知只读 API 与结构化 Trace 调试视图，Admin 只读工具覆盖情绪、工作区、学习审核列表和按 scope 的长期记忆召回；写入与审核操作仍由 `emotion_set`、`learning_teach`、`learning_review` 承担，WebUI 只读端点统一限制为 GET/HEAD 并保留 token、loopback、same-origin 与安全响应头边界。
+- Phase 5 已完成发布收口：全量 `go test -race ./...` 在允许回环监听权限下真实通过；长会话、摘要失败、重启持久化、并发与迁移回归定向重复通过；`gofmt` / `git diff --check` / `go vet` / `go build` 全绿；README、BRAIN、MANUAL、计划与配置模板同步；真实 LLM smoke 返回 `OK`，OneBot 因无可达真实端点/凭据明确记录为未执行。
 
 ## 4. 总体设计
 
@@ -88,9 +99,9 @@
 
 旧的 `memory.recent`、`reflection.summarizer`、`stylelearn`、`jargonlearn`：
 
-- 旧 bundle 保留
-- 新标准包不再同时启用，避免两套窗口/双写
-- 数据迁移到新表后逐步退役
+- 旧插件仍可独立注册或用于无 Store 回退
+- 标准包在统一插件可用时不得同时启用造成窗口/摘要/学习双写（Phase 1–2 收口）
+- 历史数据迁移到新表后逐步退役
 
 ### 4.3 聊天模式边界
 
@@ -179,7 +190,7 @@ type WorkingSet struct {
     Recent         []MessageSummary
     Summary        string
     SummaryUpTo    uint64
-    Scene          SceneState
+    Scene          string
     HotTools       []ToolHotness
     HotMemories    []MemoryItem
     Emotion        EmotionState
@@ -367,7 +378,7 @@ type ToolSelector interface {
 
 - 保留 critical
 - 按情绪/技能/热度排序
-- 最多 12 个（可配置）
+- 默认最多 16 个（`MaxSelectedTools` 可配置）
 - 选择失败 fail-open 返回全部工具
 - 记录 Trace
 - 工具成功/失败写 tool_usage，驱动热工具晋升
@@ -376,18 +387,12 @@ type ToolSelector interface {
 
 ### 11.1 SDK
 
-新增：
+Phase 0 已落地：
 
-- `internal/sdk/memory.go`：`MemoryKind`/`MemoryItem`/`WorkingSet`/`MemoryStore` 可选契约
-- `internal/sdk/learning.go`：`LearningKind`/`LearningItem`/`LearningProvider`
-- `internal/sdk/emotion.go`：`EmotionState`/`EmotionProvider`
-- `internal/sdk/tool.go`：`Tags`
-- `internal/sdk/context.go`：
-  - `Turn.Emotion`
-  - `Turn.Working`
-  - `Turn.Learning`
-  - `Turn.Tools`（最终工具）
-  - `WorkingSetProvider`、`LearningProvider`、`ToolSelector`
+- `internal/sdk/cognitive.go`：`MemoryItem`、`MessageSummary`、`ToolHotness`、`WorkingSet`、`LearningItem`、`EmotionState` 及 `WorkingSetProvider` / `LearningProvider` / `EmotionProvider` / `CognitiveView`
+- `internal/sdk/tool.go`：`ToolSpec.Tags`
+- `internal/sdk/context.go`：`Turn.Working` / `Turn.Emotion` / `Turn.Learning` / `Turn.Tools`
+- `internal/sdk/trace.go`：`Tier`、`WorkingSummaryTokens`、`WorkingRecentTokens`、`EmotionBefore/After`、`ToolSelection`、`RecalledMemoryIDs`
 
 ### 11.2 Kernel / TurnEngine
 
@@ -444,17 +449,25 @@ BeforeTurn hooks
 
 ## 12. 存储
 
-新增 v5 migration（v4 -> v5）：
+Phase 0 已把 Store 从 v5 连续迁移到 v7（v5 → v6 → v7），并保证部分执行过 v5 的库也能补齐向前迁移：
 
-- `memory_items`
-- `learning_items`
-- `tool_usage`
-- `emotion_states`
-- `conversation_summaries`（可选，或并入 memory_items）
+- v5：`memory_items`、`learning_items`
+- v6：清理重复 `memory_items` 后建立 `(scope, content)` 唯一索引；迁移前补建缺失表和索引
+- v7：`conversation_messages`、`conversation_states`、`tool_usage`、`emotion_states`；清理重复 `learning_items` 后建立 `(scope, kind, content)` 唯一索引；迁移前补建缺失表
+- 打开高于支持版本（当前 >7）的库会直接拒绝，避免旧程序写入未来 schema
 
-建议字段：
+核心表：
 
 ```sql
+conversation_messages(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL, event_id TEXT, actor_id TEXT,
+  actor_name TEXT, role TEXT, content TEXT, created_at DATETIME NOT NULL
+)
+conversation_states(
+  conversation_id TEXT PRIMARY KEY, kind TEXT, summary TEXT,
+  summary_upto INTEGER, updated_at DATETIME NOT NULL
+)
 memory_items(
   id TEXT PRIMARY KEY, scope TEXT, kind TEXT, content TEXT,
   tags TEXT, source TEXT, confidence REAL, strength REAL,
@@ -468,9 +481,9 @@ learning_items(
   last_used_at DATETIME, created_at DATETIME
 )
 tool_usage(
-  conversation_id TEXT, tool TEXT, use_count INTEGER,
+  scope TEXT, tool TEXT, use_count INTEGER,
   success_count INTEGER, failure_count INTEGER, last_used_at DATETIME,
-  PRIMARY KEY (conversation_id, tool)
+  PRIMARY KEY (scope, tool)
 )
 emotion_states(
   conversation_id TEXT PRIMARY KEY, valence REAL, arousal REAL,
@@ -481,8 +494,8 @@ emotion_states(
 旧表：
 
 - `memories` / `style_expressions` / `jargons` 保留
-- 首次启动可选迁移为 legacy 条目
-- 不破坏旧 runtime
+- 首次启动可选迁移为 legacy 条目（后续阶段）
+- Store repo 在写入前限制 confidence / strength / salience 范围
 
 ## 13. 插件与标准包
 
@@ -495,8 +508,8 @@ emotion_states(
 
 旧插件：
 
-- 旧 bundle 保留
-- 新 bundle 不同时启用
+- 旧插件可保留作无 Store 回退或独立使用
+- 标准包在统一插件可用时不再同时注册（Phase 1–2 完成）
 - 文档标注 deprecated
 
 ## 14. 配置草案
@@ -544,51 +557,54 @@ emotion:
 
 ## 15. 实施阶段
 
-### Phase 0：契约与存储
+### Phase 0：契约与存储（已完成）
 
-- SDK 类型/接口
-- Store v5 migration + repo 接口
-- 兼容旧表
-- 测试：migration、旧数据、空配置
+- [x] SDK 类型/接口、认知快照与 Trace 字段
+- [x] Store v5 → v6 → v7 migration + 完整 repo
+- [x] 兼容旧表、唯一约束、未来 schema 拒绝
+- [x] 工具选择 critical/cap/fail-open 内核边界
+- [x] 测试：migration、旧数据、repo、内核选择边界、空配置
 
-### Phase 1：memory.tiered（WorkingSet + LongTerm）
+### Phase 1：memory.tiered（WorkingSet + LongTerm，已完成）
 
-- 最近窗口/pending/滚动摘要
-- LongTerm 全量归档
-- `memory_recall` 工具
-- 热工具/热记忆与强化
-- 测试：窗口溢出、摘要失败、默认不召回、重启恢复
+- [x] 最近窗口/pending/滚动摘要与 profile
+- [x] `conversation_messages` 原始归档、`conversation_states` 摘要水位、重启重建
+- [x] LongTerm 默认不自动注入；显式 `memory_recall`
+- [x] 召回与成功反馈分离、热工具/热记忆、TTL、话题切换、retention/export
+- [x] 测试：100 条消息、窗口溢出、摘要失败重试、默认不召回、重启恢复、scope 隔离
 
-### Phase 2：reflection.learning
+### Phase 2：reflection.learning（已完成）
 
-- learning_items repo
-- 表达/黑话迁移
-- 技能抽取/验证
-- ContextProvider + LearningProvider
-- 测试：分类、去重、confidence、成功/失败强化
+- [x] learning_items repo 生命周期与状态机
+- [x] 采样、表达/黑话/技能抽取、敏感/污染防护
+- [x] 成功/失败强化、自动归档、人工确认
+- [x] ContextProvider + LearningProvider + ToolHints 注入
+- [x] 标准包去除与 stylelearn/jargonlearn 双写
+- [x] 测试：分类、去重、confidence、成功/失败强化、工具选择联动
 
-### Phase 3：drive.emotion + ToolSelector
+### Phase 3：drive.emotion + ToolSelector（已完成）
 
-- PAD 状态、Observer、EmotionProvider
-- 情绪风格块
-- ToolSelector + tool tags
-- 大波动调试 + emotion_set
-- 测试：高低情绪风格/工具差异、critical 工具保留、safety 不受影响
+- [x] `emotion_states` 持久化、PAD 快照、衰减/增益/`debug_volatile`
+- [x] Observer / EmotionProvider / BeforeTurn / AfterTurn / Trace `EmotionAfter`
+- [x] 情绪风格块与 memory feedback/salience 联动
+- [x] 统一 ToolSelector：critical、情绪 tags、Learning.ToolHints、tool heat、reasons、cap/fail-open
+- [x] 测试：高低情绪风格/工具差异、critical 保留、safety/filter/governance 不受影响
 
-### Phase 4：WebUI/Admin 与调试
+### Phase 4：WebUI/Admin 与调试（已完成）
 
-- /api/emotion
-- /api/memory/working
-- /api/learning
-- admin emotion_set/learn/memory_recall
-- Trace 页面展示
+- [x] `/api/emotion`、`/api/memory/working`、`/api/learning`
+- [x] Admin 认知查询/审核工具（`emotion_set`、学习审核、工作区/召回调试）
+- [x] Trace 展示认知快照与工具选择信息
+- [x] 保持 token、loopback、same-origin、写操作 401/403 防护
+- [x] 审查 WebUI `esc()` / `api()` 的 XSS 与错误展示
 
-### Phase 5：收口
+### Phase 5：收口（已完成）
 
-- 全量 `go test -race ./...`
-- `go vet` / `go build`
-- 架构文档、MANUAL、配置示例
-- 旧 runtime 回归
+- [x] 全量 `go test -race ./...`（允许回环监听权限下真实通过）
+- [x] `go vet` / `go build`（并完成 `gofmt` / `git diff --check`）
+- [x] 架构文档、README、MANUAL、配置示例收口
+- [x] 长会话、并发、重启持久化与摘要失败回归（定向 race 重复通过）
+- [x] 外部 OneBot/LLM smoke（真实 LLM 返回 `OK`；OneBot 无可达真实端点/凭据，已据实记录未执行）
 
 ## 16. 验收标准
 
@@ -636,45 +652,24 @@ emotion:
 - **工具过滤风险**：critical + fail-open，不因情绪移除安全/治理。
 - **学习污染**：candidate/active、confidence、去重、人工清理。
 - **多聊天模式**：只提供 profile，不各自建窗口/长期库。
-- **旧 runtime**：不切默认，新能力只进新 runtime。
+- **旧 runtime**：已删除，不恢复；新能力全部落在当前微内核 runtime。
 - **情绪稳定性**：大波动只在 debug，生产用稳定参数。
 
 ## 19. 文件地图
 
-新增：
+已新增/落地的核心文件：
 
-- `internal/sdk/memory.go`
-- `internal/sdk/learning.go`
-- `internal/sdk/emotion.go`
-- `internal/plugins/memory/tiered`
-- `internal/plugins/reflection/learning`
-- `internal/plugins/drive/emotion`
-- `internal/store/memory_repo.go`
-- `internal/store/learning_repo.go`
-- `internal/store/emotion_repo.go`
+- `internal/sdk/cognitive.go`、`internal/sdk/context.go`、`internal/sdk/tool.go`、`internal/sdk/trace.go`
+- `internal/store/schema.go`、`internal/store/db.go`、`internal/store/conversation_repo.go`、`internal/store/tool_usage_repo.go`
+- `internal/store/memory_item_repo.go`、`internal/store/learning_item_repo.go`、`internal/store/emotion_repo.go`
+- `internal/kernel/turn.go`、`internal/kernel/kernel.go`、`internal/kernel/registry.go`
+- `internal/plugins/memory/tiered`、`internal/plugins/reflection/learning`、`internal/plugins/drive/emotion`（Phase 1–3 已落地，Phase 5 回归通过）
+- `internal/plugins/interface/admin`、`internal/plugins/interface/webui`（Phase 4 已落地认知调试与安全边界，Phase 5 文档与回归收口）
+- `docs/REVIEW-LEARNING-EMOTION.md`（逐阶段审查记录）
 
-修改：
+## 20. 推进规则
 
-- `internal/sdk/context.go`
-- `internal/sdk/tool.go`
-- `internal/sdk/admin.go`
-- `internal/kernel/turn.go`
-- `internal/kernel/kernel.go`
-- `internal/kernel/host.go`
-- `internal/store/schema.go`
-- `bundles/standard/bundle.go`
-- `cmd/icarosu/main.go`
-- `internal/plugins/interface/admin`
-- `internal/plugins/interface/webui`
-- `docs/ARCHITECTURE.md` / `docs/KERNEL.md` / `docs/PLUGIN_DEV.md`
-
-## 20. 建议的第一批任务
-
-1. SDK 契约 + v5 migration
-2. `memory.tiered` 的最近窗口/摘要/长期归档
-3. `memory_recall` 工具
-4. `reflection.learning` 的 expression/jargon
-5. `drive.emotion` 的风格块 + debug_volatile
-6. ToolSelector + tool tags
-7. WebUI/Admin 调试页
-8. 全量测试与真实 smoke
+1. 严格按 Phase 0 → 5 顺序推进，前一阶段未通过测试与 review 不进入下一阶段。
+2. 每阶段至少完成实现、自动化测试、`go vet`/`go build`、代码审查与 review 文档记录。
+3. 阶段文档只描述已落地能力；目标行为明确标记为后续阶段。
+4. 全部阶段完成且全量 `go test -race ./...` 通过后，才向用户做一次总汇报。

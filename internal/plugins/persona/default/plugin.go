@@ -66,12 +66,37 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 	if p.prompt == "" {
 		return nil, nil
 	}
-	return []sdk.ContextBlock{{
+	blocks := []sdk.ContextBlock{{
 		Source:   "persona",
 		Role:     "system",
 		Content:  p.prompt,
 		Priority: 100,
-	}}, nil
+	}}
+	if turn != nil {
+		if style := replyStyleFor(turn.Event.Conversation.Kind); style != "" {
+			blocks = append(blocks, sdk.ContextBlock{
+				Source:   "persona.reply_style",
+				Role:     "system",
+				Content:  style,
+				Priority: 30,
+			})
+		}
+	}
+	return blocks, nil
+}
+
+// replyStyleFor 按会话场景补充回复长度与语气约束；放在低优先级动态区，避免破坏静态前缀缓存。
+func replyStyleFor(kind string) string {
+	switch kind {
+	case "group":
+		return "这是群聊：闲聊时回复 1~2 句、短句口语，别发长段落或小标题；没被点名就少插话。"
+	case "private":
+		return "这是私聊：可以自然多聊几句，但别长篇大论或像客服一样总结。"
+	case "local":
+		return "这是本地直接对话：日常闲聊保持简短口语；如果对方在提问或需要解释，可以完整说清楚。"
+	default:
+		return ""
+	}
 }
 
 func (p *Plugin) Manual() string { return manual }
@@ -97,8 +122,9 @@ func buildPrompt(cfg Config) string {
 		parts = append(parts, "说话风格："+cfg.SpeakingStyle)
 	}
 	parts = append(parts,
-		"回复通常很短，1~7 个字，像真人随手打字。",
+		"日常闲聊回复通常很短，1~2 句话就够，像真人随手打字；遇到需要解释的问题可以正常说清楚。",
 		"不要自称 AI，不要列点，不要总结，不要客服腔。",
+		"如果没想起来或没听清，可以自然承认走神或反问一句，不要编造。",
 	)
 	return strings.Join(parts, "\n")
 }

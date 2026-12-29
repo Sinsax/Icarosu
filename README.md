@@ -7,7 +7,7 @@ Go 编写的 AI 聊天机器人 CLI：微内核 + 编译期插件。默认在本
 - **本地优先**：`chat` 通过 stdin/stdout 直接对话，无需 OneBot 或 QQ 配置。
 - **完整 CLI**：`chat` / `ask` / `serve` / `config init|validate|show` / `version` / `help`。
 - **可观测性**：结构化日志同时写 stderr 与内存缓冲（WebUI 可筛选查看）；内核、服务、适配器与全部插件上报状态、计数器、最近活动、最近错误与详情。
-- **WebUI 管理**：`serve` 始终启动 WebUI，可查看状态/模块/日志/Trace，并在页面内启停、重启、修改 OneBot 适配器配置（持久化到 `core.yaml`）。
+- **WebUI 管理**：`serve` 始终启动 WebUI，可查看状态/模块/日志/结构化 Trace，调试会话情绪、WorkingSet 与 Learning，并在页面内启停、重启、修改 OneBot 适配器配置（持久化到 `core.yaml`）。
 - **配置拆分**：核心与内置插件配置在 `core.yaml`，Provider 与密钥在 `providers.yaml`，第三方插件配置在 `plugins/<id>.yaml`。
 - **可嵌入运行时**：`internal/runtime` 提供 `New` / `Start` / `Stop` / `HandleEvent` / `Ask`，CLI 与未来 WebUI/GUI 共用同一套装配逻辑。
 - **微内核插件**：事件去重、同会话串行调度、固定回合回路、上下文预算、工具循环、治理/渲染/动作路由、后台 Runner 与子 Agent、Trace/metrics/health。
@@ -98,9 +98,12 @@ Icarosu server started
 
 - WebUI 默认监听 `127.0.0.1:8080`（`plugins.interface.webui.addr`），监听非回环地址时必须设置 `token`；写操作（适配器启停/配置修改）在未设置 token 时返回 403。
 - WebUI 页面可查看状态总览、模块上报、结构化日志（按级别/模块/关键字筛选）、插件、工具 Schema 与最近 Trace。
+- 认知调试：输入 `conversation_id` 可查看当前情绪 PAD 与短期工作区（最近窗口、滚动摘要、热工具/热记忆）；学习区可按 scope、status 与 limit 筛选学习条目。
+- Trace 卡片展示 `Tier`、`WorkingSummaryTokens` / `WorkingRecentTokens`、`EmotionBefore` / `EmotionAfter`、`ToolSelection.*`（selector、kept/dropped、执行原因、排序原因、limit、fallback）、`RecalledMemoryIDs`、`Decision`、`Tools`、`LLM`、`Actions` 与 `Errors`；动态文本统一使用 `textContent` 或 HTML 转义。
+- WebUI 只读 API 仅接受 `GET`/`HEAD`（其它方法返回 `405` 与 `Allow: GET, HEAD`），错误响应为不泄露内部细节的 JSON；同时启用 `Content-Security-Policy`、`X-Content-Type-Options`、`X-Frame-Options`、`Referrer-Policy` 与 API `Cache-Control: no-store`。same-origin 写入校验以请求 `Host` 为边界，反向代理部署需保持 Host 与对外来源一致。
 - 适配器管理：在 WebUI 中启停/重启 OneBot，编辑 `ws_url`、`access_token`、`admin_ids`、`enabled`；保存后立即生效并写回 `configs/core.yaml`。`access_token` 只显示 `***`，不会返回真实值。
 - 也可以直接在 `configs/core.yaml` 的 `plugins.adapter.onebot` 中配置：`enabled: true` 时启动即异步连接 OneBot v11 正向 WebSocket。
-- WebUI API：`GET /healthz`、`/api/status`、`/api/modules`、`/api/logs?limit=&level=&module=&search=`、`/api/adapters`、`/api/plugins`、`/api/tools/schema`、`/api/traces`、`/metrics`；`POST /api/adapters/{id}/start|stop|restart`、`PUT /api/adapters/{id}/config`（写操作需要 token，且校验同源）。
+- WebUI API：`GET /healthz`、`/api/status`、`/api/modules`、`/api/logs?limit=&level=&module=&search=`、`/api/adapters`、`/api/plugins`、`/api/tools/schema`、`/api/traces`、`/api/emotion?conversation_id=`、`/api/memory/working?conversation_id=`、`/api/learning?scope=&status=&limit=`、`/metrics`；`POST /api/adapters/{id}/start|stop|restart`、`PUT /api/adapters/{id}/config`（写操作需要 token，且校验同源）。
 
 ## CLI 命令参考
 
@@ -150,6 +153,8 @@ configs/
 - `log.level`：`debug` / `info` / `warn` / `error`。
 - `store`：SQLite 存储配置；`dsn` 留空时关闭长期存储（分层记忆与学习自动降级）。
 - `queue`：调度器 worker 数与队列缓冲。
+- `context.max_tokens`：回合上下文预算（默认 3000，按约 3 字符 1 token 估算；超出时按优先级截断，预算耗尽则省略剩余块）。
+- 上下文块按 Priority 降序进入预算：人格提示词、学习/表达记忆、`memory.summary`、`memory.recent`、复读提醒、场景约束与动态情绪等。LongTerm 默认不自动注入，只有显式 `memory_recall` 才会检索长期记忆。
 - `plugins.<插件ID>`：内置插件配置，内容直接是该插件的配置映射；未列出的插件使用插件自带的 `DefaultConfig()`。
 
 模板中已包含以下内置插件配置段：
@@ -158,18 +163,20 @@ configs/
 |---|---|
 | `adapter.onebot` | OneBot v11 接入：`enabled`、`ws_url`、`access_token`、`admin_ids` |
 | `persona.default` | 人格提示词；`system_prompt` 非空时覆盖结构化人格字段 |
-| `drive.attention` | 触发决策：关键词与随机接话概率 |
-| `drive.emotion` | 快慢轨情绪与工具排序 |
+| `drive.attention` | 触发决策：关键词、随机接话概率与 `random_cooldown_seconds` 群聊冷却（冷却期内延迟重试） |
+| `drive.emotion` | 持久化 PAD 快慢轨情绪（衰减/增益/`debug_volatile`）、`EmotionProvider`、Trace `EmotionAfter`、高优先级风格块、memory salience 联动与统一 `ToolSelector`/`RankingReasons`；`emotion_set` 为 AdminOnly |
 | `drive.respond` | 拖延回复与后台深度思考 |
 | `governance.filter` | 群/用户白名单或黑名单 |
-| `governance.safety` | 违禁词过滤 |
-| `interface.webui` | WebUI：`addr`、`token`（`serve` 强制启用，无需 `enabled`） |
-| `memory.tiered` | 分层记忆窗口与摘要 |
-| `reflection.learning` | 学习条目采样与注入 |
+| `governance.safety` | 违禁词过滤；出站命中时先替换为 `***` 降级，再尝试 LLM 改写 |
+| `interface.admin` | AdminOnly 查询工具（共 11 个）：状态/插件/模块/日志/适配器/Trace、只读手册，以及认知调试 `admin_emotion`、`admin_working_set`、`admin_learning`、`admin_memory_recall`；写入/审核仍由 `emotion_set`、`learning_teach`、`learning_review` 承担 |
+| `interface.webui` | WebUI：`addr`、`token`（`serve` 强制启用，无需 `enabled`）；含认知调试 API 与结构化 Trace |
+| `memory.tiered` | 分层工作区：最近原文、pending 内部缓冲、滚动摘要水位、原始消息持久化、重启重建、显式 `memory_recall`/`memory_save`、热工具/热记忆、TTL、话题过滤、导出与受保护压缩；LongTerm 默认不自动注入 |
+| `reflection.learning` | 统一学习闭环：采样抽取与敏感/污染防护、`candidate/active/pinned/archived` 状态机、成功/失败强化与自动归档、candidate 技能 ToolHints 验证晋升、`LearningProvider`/上下文注入、`learning_teach`/`learning_review` |
 | `reflection.steal` | 表情包识别与保存：`probability`、`directory` |
-| `reflection.summarizer` | 群聊总结 |
-| `reflection.stylelearn` | 表达方式学习 |
-| `reflection.jargonlearn` | 群内黑话/梗学习 |
+| `reflection.summarizer` | 对话/群聊总结（仅在无 Store 的回退路径注册，避免与 `memory.tiered` 重复摘要） |
+| `reflection.replylog` | 记录最近助手回复并检测连续复读口癖，注入风格提醒：`max_replies`、`repeat_threshold` |
+| `reflection.stylelearn` | 表达方式学习（旧插件；标准包在有统一学习 Store 时不再注册，仅在无 Store 时回退） |
+| `reflection.jargonlearn` | 群内黑话/梗学习（旧插件；标准包在有统一学习 Store 时不再注册，仅在无 Store 时回退） |
 | `reflection.membersync` | 群成员同步 |
 
 ### `providers.yaml`
@@ -188,7 +195,7 @@ configs/
 ## 架构
 
 - 内核（`internal/kernel`）：事件去重、同会话串行调度、固定回合回路、上下文预算、内核工具循环、治理/渲染/动作路由、通用后台 Runner、子 Agent、Trace/metrics/health、插件生命周期。
-- 契约（`internal/sdk`）：`Plugin{ID()}` + 可选 `Start/Stop/Health` / `Reporter`，以及 `Observer` / `ContextProvider` / `Policy` / `Decider` / `Renderer` / `ToolProvider` / `ToolSelector` / `Responder` / `AdapterProvider` / `Runner` / `Agent` / `Emitter`；管理面可选接口 `ModuleView` / `LogSource` / `AdapterController`。
+- 契约（`internal/sdk`）：`Plugin{ID()}` + 可选 `Start/Stop/Health` / `Reporter`，以及 `Observer` / `ContextProvider` / `Policy` / `Decider` / `Renderer` / `ToolProvider` / `ToolSelector` / `Responder` / `AdapterProvider` / `Runner` / `Agent` / `Emitter`；管理面可选接口 `ModuleView` / `LogSource` / `AdapterController` / `CognitiveView` / `MemoryRecallView`。
 - 日志与上报：`internal/logger`（结构化日志 + 内存缓冲 + `NewRuntime`）、`internal/observe`（模块 `Tracker`）、`internal/kernel/report.go`（`ModuleReports`）。
 - 插件（`internal/plugins/...`）：全部通过构造器注入依赖，没有 manifest、没有 Host、没有运行时热重载；关闭插件 = 启动时不注册。
 - 运行时（`internal/runtime`）：`New` / `Start` / `Stop` / `HandleEvent` / `Ask` / `WebUIAddr` / `Logs` / `ModuleReports`，供 CLI 与未来 WebUI/GUI 复用；`WebUI: true` 时装配 OneBot 插件、适配器管理与可观测视图。
@@ -245,7 +252,7 @@ internal/
     reflection/           learning / stylelearn / jargonlearn / summarizer / membersync / steal / replylog
     renderer/default/
     tool/                 time / system
-  store/                  SQLite（schema v5）
+  store/                  SQLite（schema v7）
   llm/ vlm/ meme/ logger/ config/
   archtest/ linttest/     架构与清单/密钥检查
 data/                     SQLite 与表情包（不入库）

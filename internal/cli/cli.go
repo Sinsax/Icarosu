@@ -414,6 +414,7 @@ func configView(c *config.Config) map[string]any {
 		"log":            c.Log,
 		"store":          c.Store,
 		"queue":          c.Queue,
+		"context":        c.Context,
 		"providers":      c.Providers,
 		"llm":            c.LLM,
 		"vlm":            c.VLM,

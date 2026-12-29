@@ -24,6 +24,7 @@ type Options struct {
 	DedupMax         int
 	MaxToolRounds    int
 	MaxSelectedTools int
+	MaxContextTokens int
 	RunnerWorkers    int
 }
 
@@ -92,6 +93,9 @@ func New(opts Options) *Kernel {
 	}
 	if opts.MaxSelectedTools <= 0 {
 		opts.MaxSelectedTools = 16
+	}
+	if opts.MaxContextTokens <= 0 {
+		opts.MaxContextTokens = 3000
 	}
 	if opts.RunnerWorkers <= 0 {
 		opts.RunnerWorkers = 4
@@ -191,6 +195,9 @@ func (k *Kernel) buildEngine(ctx context.Context) error {
 		renderer       sdk.Renderer
 		responder      sdk.Responder
 		selector       sdk.ToolSelector
+		workingSet     sdk.WorkingSetProvider
+		emotion        sdk.EmotionProvider
+		learning       sdk.LearningProvider
 		providers      []sdk.ContextProvider
 		hooks          []sdk.TurnHook
 		policies       []sdk.Policy
@@ -215,6 +222,15 @@ func (k *Kernel) buildEngine(ctx context.Context) error {
 		if s, ok := p.(sdk.ToolSelector); ok {
 			selector = s
 		}
+		if ws, ok := p.(sdk.WorkingSetProvider); ok {
+			workingSet = ws
+		}
+		if em, ok := p.(sdk.EmotionProvider); ok {
+			emotion = em
+		}
+		if lp, ok := p.(sdk.LearningProvider); ok {
+			learning = lp
+		}
 		if cp, ok := p.(sdk.ContextProvider); ok {
 			providers = append(providers, cp)
 		}
@@ -232,22 +248,27 @@ func (k *Kernel) buildEngine(ctx context.Context) error {
 		}
 	}
 	engine := NewTurnEngine(TurnOptions{
-		Logger:           k.opts.Logger,
-		Clock:            k.opts.Clock,
-		LLM:              k.opts.LLM,
-		Actions:          k.actions,
-		Tools:            k.tools,
-		Providers:        providers,
-		Hooks:            hooks,
-		Policies:         policies,
-		OutputPolicies:   outputPolicies,
-		Decider:          decider,
-		Renderer:         renderer,
-		Responder:        responder,
-		ToolSelector:     selector,
-		MaxToolRounds:    k.opts.MaxToolRounds,
-		MaxSelectedTools: k.opts.MaxSelectedTools,
-		Timeout:          k.opts.Timeout,
+		Logger:             k.opts.Logger,
+		Clock:              k.opts.Clock,
+		LLM:                k.opts.LLM,
+		Actions:            k.actions,
+		Tools:              k.tools,
+		Providers:          providers,
+		Hooks:              hooks,
+		Policies:           policies,
+		OutputPolicies:     outputPolicies,
+		Decider:            decider,
+		Renderer:           renderer,
+		Responder:          responder,
+		ToolSelector:       selector,
+		WorkingSetProvider: workingSet,
+		EmotionProvider:    emotion,
+		LearningProvider:   learning,
+		Emitter:            k,
+		MaxToolRounds:      k.opts.MaxToolRounds,
+		MaxSelectedTools:   k.opts.MaxSelectedTools,
+		MaxContextTokens:   k.opts.MaxContextTokens,
+		Timeout:            k.opts.Timeout,
 	})
 	k.engineMu.Lock()
 	k.observers = observers
@@ -275,8 +296,11 @@ func (k *Kernel) HandleEvent(ctx context.Context, ev sdk.Event) (sdk.TurnResult,
 		return sdk.TurnResult{Decision: sdk.Decision{Kind: sdk.DecisionSilent, Reason: "duplicate"}}, nil
 	}
 	k.moduleLogger("kernel").Info("event received", "event_id", ev.ID, "conversation_id", ev.Conversation.ID, "kind", ev.Kind, "adapter", ev.Conversation.AdapterID, "actor_id", ev.Actor.ID)
-	for _, o := range observers {
-		k.observe(ctx, o, ev)
+	if ev.Meta["defer_attempt"] == "" {
+		// 延迟重投的事件不再重复触发 Observer，避免重复记录/归档。
+		for _, o := range observers {
+			k.observe(ctx, o, ev)
+		}
 	}
 	k.metrics.Turns.Add(1)
 	started := time.Now()

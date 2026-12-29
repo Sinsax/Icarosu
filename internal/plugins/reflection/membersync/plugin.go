@@ -143,7 +143,7 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 	}}, nil
 }
 
-func (p *Plugin) Priority() int { return 30 }
+func (p *Plugin) Priority() int { return 65 }
 func (p *Plugin) Budget() int   { return 400 }
 
 // Report 实现 sdk.Reporter。

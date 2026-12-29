@@ -106,14 +106,14 @@ func (p *Plugin) Observe(ctx context.Context, ev sdk.Event) {
 		return
 	}
 	p.tracker.Inc("summarize_started", 1)
-	if !p.wg.Go(func() { p.summarize(ev.Conversation.ID, snapshot) }) {
+	if !p.wg.Go(func() { p.summarize(ev.Conversation.ID, ev.Conversation.Kind, snapshot) }) {
 		p.mu.Lock()
 		delete(p.inflight, ev.Conversation.ID)
 		p.mu.Unlock()
 	}
 }
 
-func (p *Plugin) summarize(conv sdk.ConversationID, lines []string) {
+func (p *Plugin) summarize(conv sdk.ConversationID, kind string, lines []string) {
 	defer func() {
 		p.mu.Lock()
 		delete(p.inflight, conv)
@@ -122,8 +122,12 @@ func (p *Plugin) summarize(conv sdk.ConversationID, lines []string) {
 	ctx, cancel := context.WithTimeout(p.ctx, 20*time.Second)
 	defer cancel()
 
+	systemPrompt := "你是对话总结助手。用简洁中文总结核心内容、关键信息和人物关系，不超过 200 字。"
+	if kind == "group" {
+		systemPrompt = "你是群聊总结助手。用简洁中文总结核心话题、关键信息和人物关系，不超过 200 字。"
+	}
 	messages := []sdk.Message{
-		{Role: "system", Content: "你是群聊总结助手。用简洁中文总结核心话题、关键信息和人物关系，不超过 200 字。"},
+		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: strings.Join(lines, "\n")},
 	}
 	summary, err := p.llm.Chat(ctx, messages)
@@ -154,15 +158,19 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 	if summary == "" {
 		return nil, nil
 	}
+	label := "对话总结："
+	if turn.Event.Conversation.Kind == "group" {
+		label = "群聊总结："
+	}
 	return []sdk.ContextBlock{{
 		Source:   "memory.summary",
 		Role:     "system",
-		Content:  "群聊总结：" + summary,
+		Content:  label + summary,
 		Priority: 40,
 	}}, nil
 }
 
-func (p *Plugin) Priority() int { return 40 }
+func (p *Plugin) Priority() int { return 60 }
 func (p *Plugin) Budget() int   { return 300 }
 
 func eventText(ev sdk.Event) string {

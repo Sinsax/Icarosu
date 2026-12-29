@@ -31,6 +31,7 @@ import (
 	jargonlearn "icarosu/internal/plugins/reflection/jargonlearn"
 	learning "icarosu/internal/plugins/reflection/learning"
 	membersync "icarosu/internal/plugins/reflection/membersync"
+	replylog "icarosu/internal/plugins/reflection/replylog"
 	steal "icarosu/internal/plugins/reflection/steal"
 	stylelearn "icarosu/internal/plugins/reflection/stylelearn"
 	summarizer "icarosu/internal/plugins/reflection/summarizer"
@@ -54,6 +55,8 @@ type Options struct {
 	In      io.Reader
 	Out     io.Writer
 	Logger  *slog.Logger
+	// Clock 是可注入时钟；未设置时内核、情绪与记忆插件使用真实时间。
+	Clock sdk.Clock
 	// LogWriter 在 Logger 为空时用于创建运行时日志（文本输出到此 writer，同时写入内存缓冲）。
 	LogWriter io.Writer
 	// ConfigPath 是 core.yaml 路径；WebUI 修改适配器配置时写回该文件。
@@ -225,6 +228,10 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	if _, err := cfg.Plugin("reflection.learning", &learningCfg); err != nil {
 		return nil, err
 	}
+	replylogCfg := replylog.DefaultConfig()
+	if _, err := cfg.Plugin("reflection.replylog", &replylogCfg); err != nil {
+		return nil, err
+	}
 	webuiCfg := webuiplugin.DefaultConfig()
 	if _, err := cfg.Plugin("interface.webui", &webuiCfg); err != nil {
 		return nil, err
@@ -254,14 +261,17 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 
 	k := kernel.New(kernel.Options{
 		Logger:           log,
+		Clock:            opts.Clock,
 		LLM:              llmClient,
 		Timeout:          20 * time.Second,
 		SchedulerWorkers: cfg.Queue.Workers,
 		SchedulerBuffer:  cfg.Queue.Buffer,
+		MaxContextTokens: cfg.Context.MaxTokens,
 	})
 
 	deps := standard.Deps{
 		LLM:         llmClient,
+		Clock:       opts.Clock,
 		Logger:      log,
 		Members:     members,
 		Vision:      vision,
@@ -282,10 +292,12 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 		Steal:       stealCfg,
 		Tiered:      tieredCfg,
 		Learning:    learningCfg,
+		Replylog:    replylogCfg,
 	}
 	if st != nil {
 		deps.Store = st
 		deps.Learn = st
+		deps.EmotionStore = st
 	}
 
 	var adapterMgr *adapterManager
@@ -303,6 +315,7 @@ func New(cfg *config.Config, opts Options) (*Runtime, error) {
 	}
 
 	plugins := standard.Build(deps)
+	view.bindCognitiveProviders(plugins)
 	plugins = append(plugins, adminplugin.New(view, log))
 	if adapterPlugin != nil {
 		plugins = append(plugins, adapterPlugin)

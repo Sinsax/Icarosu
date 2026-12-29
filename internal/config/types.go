@@ -13,6 +13,7 @@ type Config struct {
 	Log           LogConfig                 `yaml:"log" json:"log"`
 	Store         StoreConfig               `yaml:"store" json:"store"`
 	Queue         QueueConfig               `yaml:"queue" json:"queue"`
+	Context       ContextConfig             `yaml:"context" json:"context"`
 	Providers     map[string]ProviderConfig `yaml:"providers,omitempty" json:"providers,omitempty"`
 	LLM           LLMConfig                 `yaml:"llm" json:"llm"`
 	VLM           VLMConfig                 `yaml:"vlm" json:"vlm"`
@@ -35,6 +36,11 @@ type StoreConfig struct {
 type QueueConfig struct {
 	Workers int `yaml:"workers" json:"workers"`
 	Buffer  int `yaml:"buffer" json:"buffer"`
+}
+
+// ContextConfig 控制回合上下文预算。
+type ContextConfig struct {
+	MaxTokens int `yaml:"max_tokens" json:"max_tokens"`
 }
 
 // ProviderModel 是 Provider 声明的可用模型。

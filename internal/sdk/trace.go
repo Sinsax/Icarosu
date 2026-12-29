@@ -19,13 +19,36 @@ type Trace struct {
 	CostUSD        float64
 	Errors         []TraceError
 	StartedAt      time.Time
+
+	// 认知调试信息。字段保持可选，旧数据/旧调用方可以留空。
+	Tier                 string
+	WorkingSummaryTokens int
+	WorkingRecentTokens  int
+	EmotionBefore        *EmotionState
+	EmotionAfter         *EmotionState
+	ToolSelection        *TraceToolSelection
+	RecalledMemoryIDs    []string
+}
+
+// TraceToolSelection 记录统一工具选择的保留/丢弃结果与原因。
+type TraceToolSelection struct {
+	Selector string
+	Kept     []string
+	Dropped  []string
+	Reasons  map[string]string
+	// RankingReasons 记录 selector 给出的排序依据（如 emotion/learning/hot）；
+	// Reasons 仍保留 critical/cap/fallback/not_selected 等统一执行语义。
+	RankingReasons map[string]string
+	Limit          int
+	Fallback       bool
 }
 
 type TraceBlock struct {
-	Source   string
-	Tokens   int
-	Priority int
-	Omitted  bool
+	Source    string
+	Tokens    int
+	Priority  int
+	Omitted   bool
+	Truncated bool
 }
 
 type TraceLLM struct {

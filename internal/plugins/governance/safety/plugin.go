@@ -53,6 +53,50 @@ func (p *Plugin) CheckOutput(ctx context.Context, turn *sdk.Turn, reply string) 
 	return p.checkText("output", reply)
 }
 
+// SanitizeOutput 实现 sdk.OutputSanitizer：把回复中的违禁词替换为 ***，
+// 供内核在拦截后尝试降级发送。
+func (p *Plugin) SanitizeOutput(ctx context.Context, turn *sdk.Turn, reply string) (string, error) {
+	cleaned := reply
+	for _, word := range p.cfg.Forbidden {
+		if word == "" {
+			continue
+		}
+		cleaned = replaceFold(cleaned, word, "***")
+	}
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" || strings.Trim(cleaned, "*") == "" {
+		return "", fmt.Errorf("reply only contains forbidden words")
+	}
+	if err := p.checkText("output", cleaned); err != nil {
+		return "", err
+	}
+	p.tracker.Inc("sanitized", 1)
+	p.tracker.Touch()
+	return cleaned, nil
+}
+
+// replaceFold 不区分大小写地替换所有匹配项，并保留未匹配部分。
+func replaceFold(s, old, repl string) string {
+	if old == "" {
+		return s
+	}
+	lowerS := strings.ToLower(s)
+	lowerOld := strings.ToLower(old)
+	var b strings.Builder
+	for {
+		idx := strings.Index(lowerS, lowerOld)
+		if idx < 0 {
+			b.WriteString(s)
+			break
+		}
+		b.WriteString(s[:idx])
+		b.WriteString(repl)
+		s = s[idx+len(old):]
+		lowerS = lowerS[idx+len(lowerOld):]
+	}
+	return b.String()
+}
+
 func (p *Plugin) checkText(stage, text string) error {
 	p.tracker.Touch()
 	text = strings.ToLower(text)
@@ -84,4 +128,5 @@ func eventText(ev sdk.Event) string {
 var _ sdk.Plugin = (*Plugin)(nil)
 var _ sdk.Policy = (*Plugin)(nil)
 var _ sdk.OutputPolicy = (*Plugin)(nil)
+var _ sdk.OutputSanitizer = (*Plugin)(nil)
 var _ sdk.Reporter = (*Plugin)(nil)

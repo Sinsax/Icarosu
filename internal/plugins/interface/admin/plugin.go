@@ -193,7 +193,143 @@ func (p *Plugin) Tools() []sdk.Tool {
 				return jsonResult(p.view.RecentTraces(limit))
 			},
 		},
+		{
+			Name:      "admin_emotion",
+			Summary:   "查询指定会话的当前情绪 PAD 快照（管理员调试）",
+			Schema:    json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string"}},"required":["conversation_id"]}`),
+			AdminOnly: true,
+			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_emotion_calls", 1)
+				p.tracker.Touch()
+				cv, err := p.cognitiveView()
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				var args struct {
+					ConversationID string `json:"conversation_id"`
+				}
+				if err := json.Unmarshal(call.Arguments, &args); err != nil || strings.TrimSpace(args.ConversationID) == "" {
+					return sdk.ToolResult{}, fmt.Errorf("conversation_id is required")
+				}
+				state, err := cv.Emotion(ctx, sdk.ConversationID(strings.TrimSpace(args.ConversationID)))
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				return jsonResult(state)
+			},
+		},
+		{
+			Name:      "admin_working_set",
+			Summary:   "查询指定会话的短期工作区快照（最近窗口、摘要、热工具/记忆）",
+			Schema:    json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string"}},"required":["conversation_id"]}`),
+			AdminOnly: true,
+			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_working_set_calls", 1)
+				p.tracker.Touch()
+				cv, err := p.cognitiveView()
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				var args struct {
+					ConversationID string `json:"conversation_id"`
+				}
+				if err := json.Unmarshal(call.Arguments, &args); err != nil || strings.TrimSpace(args.ConversationID) == "" {
+					return sdk.ToolResult{}, fmt.Errorf("conversation_id is required")
+				}
+				workingSet, err := cv.WorkingSet(ctx, sdk.ConversationID(strings.TrimSpace(args.ConversationID)))
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				return jsonResult(workingSet)
+			},
+		},
+		{
+			Name:      "admin_learning",
+			Summary:   "查看学习条目审核列表，可按 scope/status 过滤；省略 scope 时跨会话列出",
+			Schema:    json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string"},"status":{"type":"string","enum":["candidate","active","pinned","archived"]},"limit":{"type":"integer","minimum":1,"maximum":200}}}`),
+			AdminOnly: true,
+			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_learning_calls", 1)
+				p.tracker.Touch()
+				cv, err := p.cognitiveView()
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				args := struct {
+					Scope  string `json:"scope"`
+					Status string `json:"status"`
+					Limit  int    `json:"limit"`
+				}{Limit: 50}
+				if len(call.Arguments) > 0 {
+					if err := json.Unmarshal(call.Arguments, &args); err != nil {
+						return sdk.ToolResult{}, fmt.Errorf("invalid arguments: %w", err)
+					}
+				}
+				if args.Limit <= 0 {
+					args.Limit = 50
+				}
+				if args.Limit > 200 {
+					args.Limit = 200
+				}
+				items, err := cv.Learning(ctx, strings.TrimSpace(args.Scope), strings.TrimSpace(args.Status), args.Limit)
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				if items == nil {
+					items = []sdk.LearningItem{}
+				}
+				return jsonResult(items)
+			},
+		},
+		{
+			Name:      "admin_memory_recall",
+			Summary:   "调试长期记忆召回：按 scope/关键词/kind 检索，scope 为空时跨会话查看",
+			Schema:    json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string"},"query":{"type":"string"},"kind":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["query"]}`),
+			AdminOnly: true,
+			Execute: func(ctx context.Context, call sdk.ToolCall) (sdk.ToolResult, error) {
+				p.tracker.Inc("tool_memory_recall_calls", 1)
+				p.tracker.Touch()
+				mv, ok := p.view.(sdk.MemoryRecallView)
+				if !ok {
+					return sdk.ToolResult{}, fmt.Errorf("memory recall view is not available")
+				}
+				var args struct {
+					Scope string `json:"scope"`
+					Query string `json:"query"`
+					Kind  string `json:"kind"`
+					Limit int    `json:"limit"`
+				}
+				if err := json.Unmarshal(call.Arguments, &args); err != nil || strings.TrimSpace(args.Query) == "" {
+					return sdk.ToolResult{}, fmt.Errorf("query is required")
+				}
+				if args.Limit <= 0 {
+					args.Limit = 10
+				}
+				if args.Limit > 100 {
+					args.Limit = 100
+				}
+				items, err := mv.RecallMemories(ctx, strings.TrimSpace(args.Scope), strings.TrimSpace(args.Query), strings.TrimSpace(args.Kind), args.Limit)
+				if err != nil {
+					return sdk.ToolResult{}, err
+				}
+				if items == nil {
+					items = []sdk.MemoryItem{}
+				}
+				return jsonResult(items)
+			},
+		},
 	}
+}
+
+func (p *Plugin) cognitiveView() (sdk.CognitiveView, error) {
+	if p.view == nil {
+		return nil, fmt.Errorf("admin view is not configured")
+	}
+	view, ok := p.view.(sdk.CognitiveView)
+	if !ok {
+		return nil, fmt.Errorf("cognitive view is not available")
+	}
+	return view, nil
 }
 
 func (p *Plugin) Manual() string { return manual }
@@ -201,7 +337,7 @@ func (p *Plugin) Manual() string { return manual }
 // Report 实现 sdk.Reporter。
 func (p *Plugin) Report(ctx context.Context) sdk.ModuleReport {
 	report := p.tracker.Report()
-	report.Details = map[string]any{"tools": 7}
+	report.Details = map[string]any{"tools": 11}
 	return report
 }
 

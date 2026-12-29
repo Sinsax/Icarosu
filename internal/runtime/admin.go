@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"icarosu/internal/kernel"
 	"icarosu/internal/llm"
@@ -22,6 +24,25 @@ type adminView struct {
 	memes    *meme.Store
 	logs     *logger.Buffer
 	adapters *adapterManager
+	working  sdk.WorkingSetProvider
+	emotion  sdk.EmotionProvider
+}
+
+// bindCognitiveProviders 在标准包装配完成后绑定唯一的工作区/情绪 Provider。
+// 这里只持有接口，不依赖具体插件类型；Kernel 在注册阶段仍会执行单例检查。
+func (v *adminView) bindCognitiveProviders(plugins []sdk.Plugin) {
+	for _, plugin := range plugins {
+		if v.working == nil {
+			if provider, ok := plugin.(sdk.WorkingSetProvider); ok {
+				v.working = provider
+			}
+		}
+		if v.emotion == nil {
+			if provider, ok := plugin.(sdk.EmotionProvider); ok {
+				v.emotion = provider
+			}
+		}
+	}
 }
 
 func (v *adminView) PluginStatuses() []sdk.PluginStatus { return v.kernel.PluginStatuses() }
@@ -118,6 +139,118 @@ func (v *adminView) RestartAdapter(ctx context.Context, id string) error {
 	return v.adapters.RestartAdapter(ctx, id)
 }
 
+func (v *adminView) WorkingSet(ctx context.Context, convID sdk.ConversationID) (sdk.WorkingSet, error) {
+	if v.working == nil || v.store == nil {
+		return sdk.WorkingSet{}, errWorkingSetUnavailable
+	}
+	convID = sdk.ConversationID(strings.TrimSpace(string(convID)))
+	if convID == "" {
+		return sdk.WorkingSet{}, errConversationIDRequired
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sdk.WorkingSet{}, ctx.Err()
+	}
+	return v.working.WorkingSet(ctx, convID)
+}
+
+func (v *adminView) Emotion(ctx context.Context, convID sdk.ConversationID) (sdk.EmotionState, error) {
+	if v.emotion == nil {
+		return sdk.EmotionState{}, errEmotionUnavailable
+	}
+	convID = sdk.ConversationID(strings.TrimSpace(string(convID)))
+	if convID == "" {
+		return sdk.EmotionState{}, errConversationIDRequired
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sdk.EmotionState{}, ctx.Err()
+	}
+	return v.emotion.Emotion(ctx, convID)
+}
+
+func (v *adminView) Learning(ctx context.Context, scope, status string, limit int) ([]sdk.LearningItem, error) {
+	if v.store == nil {
+		return nil, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	scope = strings.TrimSpace(scope)
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status != "" && !store.ValidLearningStatus(status) {
+		return nil, fmt.Errorf("invalid learning status %q", status)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	records, err := v.store.ListLearningItemsForReview(scope, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]sdk.LearningItem, 0, len(records))
+	for _, record := range records {
+		items = append(items, sdk.LearningItem{
+			ID:           record.ID,
+			Scope:        record.Scope,
+			Kind:         record.Kind,
+			Title:        record.Title,
+			Content:      record.Content,
+			Trigger:      record.Trigger,
+			ToolHints:    append([]string(nil), record.ToolHints...),
+			Tags:         append([]string(nil), record.Tags...),
+			Confidence:   record.Confidence,
+			Status:       record.Status,
+			UseCount:     record.UseCount,
+			SuccessCount: record.SuccessCount,
+			FailureCount: record.FailureCount,
+			LastUsedAt:   record.LastUsedAt,
+			CreatedAt:    record.CreatedAt,
+		})
+	}
+	return items, nil
+}
+
+func (v *adminView) RecallMemories(ctx context.Context, scope, query, kind string, limit int) ([]sdk.MemoryItem, error) {
+	if v.store == nil {
+		return nil, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	records, err := v.store.FindMemoryItemsForReview(strings.TrimSpace(scope), strings.TrimSpace(query), strings.TrimSpace(kind), limit)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]sdk.MemoryItem, 0, len(records))
+	for _, record := range records {
+		items = append(items, sdk.MemoryItem{
+			ID:                record.ID,
+			Scope:             record.Scope,
+			Kind:              record.Kind,
+			Content:           record.Content,
+			Tags:              append([]string(nil), record.Tags...),
+			Source:            record.Source,
+			Confidence:        record.Confidence,
+			Strength:          record.Strength,
+			UseCount:          record.UseCount,
+			SuccessCount:      record.SuccessCount,
+			FailureCount:      record.FailureCount,
+			EmotionalSalience: record.EmotionalSalience,
+			LastUsedAt:        record.LastUsedAt,
+			CreatedAt:         record.CreatedAt,
+		})
+	}
+	return items, nil
+}
+
 func (v *adminView) UpdateAdapterConfig(ctx context.Context, id string, patch map[string]any) (sdk.AdapterStatus, error) {
 	if v.adapters == nil {
 		return sdk.AdapterStatus{}, errNoAdapterController
@@ -129,3 +262,5 @@ var _ sdk.AdminView = (*adminView)(nil)
 var _ sdk.ModuleView = (*adminView)(nil)
 var _ sdk.LogSource = (*adminView)(nil)
 var _ sdk.AdapterController = (*adminView)(nil)
+var _ sdk.CognitiveView = (*adminView)(nil)
+var _ sdk.MemoryRecallView = (*adminView)(nil)

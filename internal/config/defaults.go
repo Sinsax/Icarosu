@@ -11,6 +11,7 @@ func Default() *Config {
 		Log:           LogConfig{Level: "info"},
 		Store:         StoreConfig{Driver: "sqlite", DSN: "data/bot.db"},
 		Queue:         QueueConfig{Workers: 4, Buffer: 128},
+		Context:       ContextConfig{MaxTokens: 3000},
 		Providers: map[string]ProviderConfig{
 			"deepseek": {
 				BaseURL: "https://api.deepseek.com/v1",

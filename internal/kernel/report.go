@@ -35,12 +35,13 @@ func (k *Kernel) ModuleReports(ctx context.Context) []sdk.ModuleReport {
 		LastActivity: &now,
 		Counters:     metrics,
 		Details: map[string]any{
-			"started":     k.started,
-			"engine":      engineReady,
-			"plugins":     len(k.reg.order),
-			"adapters":    len(k.actions.List()),
-			"traces":      traceCount,
-			"trace_limit": k.traceLimit,
+			"started":            k.started,
+			"engine":             engineReady,
+			"plugins":            len(k.reg.order),
+			"adapters":           len(k.actions.List()),
+			"traces":             traceCount,
+			"trace_limit":        k.traceLimit,
+			"max_context_tokens": k.opts.MaxContextTokens,
 		},
 	}}
 

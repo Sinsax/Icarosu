@@ -48,6 +48,13 @@ type ToolSelector interface {
 	SelectTools(ctx context.Context, turn *Turn, all []ToolSpec) ([]ToolSpec, error)
 }
 
+// ToolSelectionReasoner 是 ToolSelector 的可选扩展：为每个工具提供可调试的
+// 排序依据。内核把它写入 Trace.ToolSelection.RankingReasons，不改变通用
+// Reasons 中 critical/cap/fallback/not_selected 等执行语义。
+type ToolSelectionReasoner interface {
+	ToolSelectionReasons(ctx context.Context, turn *Turn, all []ToolSpec) map[string]string
+}
+
 // ToolInvoker 是工具清单与执行的统一入口，供主回合与后台 Agent 复用。
 type ToolInvoker interface {
 	ListTools() []ToolSpec

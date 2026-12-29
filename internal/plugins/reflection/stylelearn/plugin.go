@@ -164,7 +164,7 @@ func (p *Plugin) Provide(ctx context.Context, turn *sdk.Turn) ([]sdk.ContextBloc
 	}}, nil
 }
 
-func (p *Plugin) Priority() int { return 60 }
+func (p *Plugin) Priority() int { return 75 }
 func (p *Plugin) Budget() int   { return 200 }
 
 func eventText(ev sdk.Event) string {

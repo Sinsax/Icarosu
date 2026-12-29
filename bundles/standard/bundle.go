@@ -37,6 +37,9 @@ type Deps struct {
 	Emitter sdk.Emitter
 	Store   tiered.Store
 	Learn   learning.Store
+	// EmotionStore 是 drive.emotion 的最小持久化依赖；无需迫使 tiered/learning
+	// 的测试 fake 实现情绪存储方法。
+	EmotionStore emotion.Store
 
 	Persona     persona.Config
 	Attention   attention.Config
@@ -51,6 +54,7 @@ type Deps struct {
 	Learning    learning.Config
 	Emotion     emotion.Config
 	Respond     respond.Config
+	Replylog    replylog.Config
 }
 
 // Build 返回第一方标准包（不含平台 adapter，adapter 由 main 按配置注入）。
@@ -61,27 +65,38 @@ func Build(deps Deps) []sdk.Plugin {
 		persona.NewWithConfig(deps.Persona),
 		renderer.New(),
 		attention.NewWithConfig(deps.Attention),
-		replylog.NewWithConfig(deps.Logger),
-		summarizer.NewWithConfig(deps.Summarizer, deps.LLM, deps.Logger),
-		stylelearn.NewWithConfig(deps.Stylelearn, deps.LLM, deps.Logger),
-		jargonlearn.NewWithConfig(deps.Jargonlearn, deps.LLM, deps.Logger),
+		replylog.NewWithConfigAndOptions(deps.Replylog, deps.Logger),
 		membersync.NewWithMembers(deps.Members, deps.Membersync, deps.Logger),
 		steal.NewWithDeps(deps.Vision, deps.Memes, deps.Steal, deps.Logger),
 		system.New(),
 		timeplugin.NewWithClock(deps.Clock),
 	}
 	if deps.Store != nil {
-		// tiered 已包含最近窗口与摘要；同时注册 recent 会产生重复上下文块。
-		plugins = append(plugins, tiered.NewWithStore(deps.Store, deps.Tiered, deps.LLM, deps.Logger))
+		// tiered 已包含最近窗口与摘要；同时注册 recent/summarizer 会产生重复上下文块。
+		plugins = append(plugins, tiered.NewWithClock(deps.Store, deps.Tiered, deps.LLM, deps.Clock, deps.Logger))
 	} else {
 		plugins = append(plugins, recent.New())
+		plugins = append(plugins, summarizer.NewWithConfig(deps.Summarizer, deps.LLM, deps.Logger))
 	}
 	if deps.Learn != nil {
 		plugins = append(plugins, learning.NewWithStore(deps.Learn, deps.Learning, deps.LLM, deps.Logger))
+	} else {
+		// 无统一学习 Store 时保留旧插件作为兼容回退；有 Store 时禁止与 reflection.learning 双写。
+		plugins = append(plugins,
+			stylelearn.NewWithConfig(deps.Stylelearn, deps.LLM, deps.Logger),
+			jargonlearn.NewWithConfig(deps.Jargonlearn, deps.LLM, deps.Logger),
+		)
 	}
-	if deps.Runner != nil && deps.Emitter != nil {
-		plugins = append(plugins, emotion.NewWithDeps(deps.Emotion, deps.LLM, deps.Runner, deps.Emitter, deps.Logger))
-	}
+	// 情绪插件始终注册：无 Runner/Emitter/LLM 时自动关闭慢轨，但快轨、持久化、
+	// EmotionProvider 与管理员 emotion_set 仍可用。
+	plugins = append(plugins, emotion.NewWithOptions(deps.Emotion, emotion.Options{
+		LLM:     deps.LLM,
+		Runner:  deps.Runner,
+		Emitter: deps.Emitter,
+		Store:   deps.EmotionStore,
+		Clock:   deps.Clock,
+		Logger:  deps.Logger,
+	}))
 	if deps.Agent != nil && deps.Emitter != nil {
 		plugins = append(plugins, respond.NewWithDeps(deps.Respond, deps.Agent, deps.Emitter, deps.Logger))
 	}

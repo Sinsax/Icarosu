@@ -21,6 +21,10 @@ queue:
   workers: 4
   buffer: 128
 
+# 回合上下文预算（按约 3 字符 1 token 估算；超出时按块截断或丢弃）
+context:
+  max_tokens: 3000
+
 # 内置插件配置：键为插件 ID，值直接是该插件的配置映射。
 # 未列出的插件使用插件自带的 DefaultConfig()。
 plugins:
@@ -46,9 +50,18 @@ plugins:
   drive.attention:
     keywords: ["伊卡洛斯", "icarosu"]
     random_probability: 0.02
+    # 群聊随机插话冷却时间（秒）；冷却期内命中随机概率时延迟重试
+    random_cooldown_seconds: 60
 
   drive.emotion:
     fast_track: true
+    debug_volatile: true
+    valence_gain: 0.4
+    arousal_gain: 0.3
+    dominance_gain: 0.2
+    decay_minutes: 5
+    max_delta: 0.8
+    style_budget_tokens: 120
     positive_words: ["哈哈", "谢谢", "喜欢", "棒", "可爱", "好耶"]
     negative_words: ["烦", "生气", "讨厌", "难过", "垃圾", "滚"]
     style_prefix: "当前情绪："
@@ -77,15 +90,41 @@ plugins:
     token: ""
 
   memory.tiered:
-    recent_max: 20
-    compress_after: 10
-    summary_max_tokens: 200
-    archive_enabled: true
-    default_recall_limit: 5
+    profiles:
+      group:
+        recent_max: 20
+        recent_tokens: 1200
+        compress_after_messages: 40
+        compress_after_tokens: 1600
+        summary_tokens: 400
+        pending_max: 80
+      private:
+        recent_max: 30
+        recent_tokens: 1600
+        compress_after_messages: 60
+        compress_after_tokens: 2400
+        summary_tokens: 400
+        pending_max: 80
+    longterm:
+      save_all: true
+      recall_limit: 5
+      recall_budget_tokens: 600
+    hot:
+      max_memories: 8
+      max_tools: 6
+      max_skills: 4
+      max_expressions: 6
+      ttl_minutes: 30
 
   reflection.learning:
+    sample_every: 20
     max_context_items: 10
     min_confidence: 0.5
+    promote_after_success: 2
+
+  reflection.replylog:
+    max_replies: 10
+    repeat_threshold: 3
 
   reflection.steal:
     probability: 0.8

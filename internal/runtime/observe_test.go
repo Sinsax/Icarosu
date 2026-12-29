@@ -335,3 +335,44 @@ func TestRuntimeWebUIStartsWithDisabledOneBot(t *testing.T) {
 		t.Fatalf("Stop: %v", err)
 	}
 }
+
+func TestDeferEventReinjectedWithoutRepeatingObservers(t *testing.T) {
+	llmSrv := mockLLMServer(t, "ok")
+	cfg := testConfig(t, llmSrv.URL)
+	rt, err := runtime.New(cfg, runtime.Options{Adapter: runtime.AdapterNone, LogWriter: io.Discard})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := rt.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = rt.Stop(context.Background()) }()
+
+	ev := sdk.Event{
+		ID:   "defer-e2e",
+		Kind: "message.created",
+		Conversation: sdk.Conversation{
+			ID:        "qq:group:1",
+			AdapterID: "onebot",
+			Kind:      "group",
+			Metadata:  map[string]string{"native_id": "1"},
+		},
+		Actor: sdk.Actor{ID: "qq:user:200", Name: "小明"},
+		Self:  "qq:user:1",
+		Parts: []sdk.Part{{Type: sdk.PartText, Text: "随便聊聊"}},
+		Meta:  map[string]string{"defer_attempt": "1"},
+	}
+	if _, err := rt.HandleEvent(context.Background(), ev); err != nil {
+		t.Fatalf("HandleEvent: %v", err)
+	}
+	reports := rt.ModuleReports(context.Background())
+	var tieredReport sdk.ModuleReport
+	for _, r := range reports {
+		if r.ID == "memory.tiered" {
+			tieredReport = r
+		}
+	}
+	if tieredReport.Counters["observed"] != 0 {
+		t.Fatalf("deferred retry should not re-run observers, got %+v", tieredReport.Counters)
+	}
+}

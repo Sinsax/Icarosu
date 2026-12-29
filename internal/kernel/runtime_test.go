@@ -3,6 +3,7 @@ package kernel_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -152,8 +153,82 @@ func TestTurnEngineProviderBudget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if res.Trace == nil || len(res.Trace.Blocks) != 1 || !res.Trace.Blocks[0].Omitted {
-		t.Fatalf("provider budget should omit block: %+v", res.Trace)
+	// 预算不足时截断而不是整块丢弃。
+	if res.Trace == nil || len(res.Trace.Blocks) != 1 || !res.Trace.Blocks[0].Truncated || res.Trace.Blocks[0].Omitted {
+		t.Fatalf("provider budget should truncate block: %+v", res.Trace)
+	}
+	if res.Trace.Blocks[0].Tokens > 5 || res.Trace.Blocks[0].Tokens <= 0 {
+		t.Fatalf("truncated block should fit budget: %+v", res.Trace.Blocks[0])
+	}
+}
+
+type fixedProvider struct {
+	id       string
+	priority int
+	budget   int
+	blocks   []sdk.ContextBlock
+}
+
+func (p *fixedProvider) ID() string    { return p.id }
+func (p *fixedProvider) Priority() int { return p.priority }
+func (p *fixedProvider) Budget() int   { return p.budget }
+func (p *fixedProvider) Provide(ctx context.Context, t *sdk.Turn) ([]sdk.ContextBlock, error) {
+	return p.blocks, nil
+}
+
+func TestTurnEngineGlobalContextBudgetTruncatesAndOmits(t *testing.T) {
+	llm := &testkit.FakeLLM{Reply: "ok"}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:              llm,
+		MaxContextTokens: 8,
+		Providers: []sdk.ContextProvider{
+			&fixedProvider{id: "a", priority: 100, blocks: []sdk.ContextBlock{{Source: "a", Content: strings.Repeat("甲", 30)}}},
+			&fixedProvider{id: "b", priority: 90, blocks: []sdk.ContextBlock{{Source: "b", Content: strings.Repeat("乙", 30)}}},
+			&fixedProvider{id: "c", priority: 80, blocks: []sdk.ContextBlock{{Source: "c", Content: "很短"}}},
+		},
+		Decider: &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionReply}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Trace.Blocks) != 3 {
+		t.Fatalf("expected 3 block records, got %+v", res.Trace.Blocks)
+	}
+	if !res.Trace.Blocks[0].Truncated || res.Trace.Blocks[0].Tokens > 8 {
+		t.Fatalf("first block should be truncated to global budget: %+v", res.Trace.Blocks[0])
+	}
+	if !res.Trace.Blocks[1].Omitted {
+		t.Fatalf("second block should be omitted when budget exhausted: %+v", res.Trace.Blocks[1])
+	}
+	if !res.Trace.Blocks[2].Omitted {
+		t.Fatalf("third block should be omitted when budget exhausted: %+v", res.Trace.Blocks[2])
+	}
+	// LLM 只收到截断后的块。
+	if len(llm.Messages) != 1 || len(llm.Messages[0]) != 2 {
+		t.Fatalf("unexpected messages: %+v", llm.Messages)
+	}
+	if !strings.HasPrefix(llm.Messages[0][0].Content, "甲") || strings.Contains(llm.Messages[0][0].Content, "乙") {
+		t.Fatalf("unexpected context message: %q", llm.Messages[0][0].Content)
+	}
+}
+
+func TestTurnEngineContextBudgetKeepsSmallBlocks(t *testing.T) {
+	llm := &testkit.FakeLLM{Reply: "ok"}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:              llm,
+		MaxContextTokens: 10,
+		Providers: []sdk.ContextProvider{
+			&fixedProvider{id: "a", priority: 100, blocks: []sdk.ContextBlock{{Source: "a", Content: "短块"}}},
+		},
+		Decider: &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionReply}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(res.Trace.Blocks) != 1 || res.Trace.Blocks[0].Omitted || res.Trace.Blocks[0].Truncated {
+		t.Fatalf("small block should pass unchanged: %+v", res.Trace.Blocks)
 	}
 }
 
@@ -333,4 +408,176 @@ func TestSchedulerRejectsAfterClose(t *testing.T) {
 	if err := s.Submit(context.Background(), sdk.Event{Conversation: sdk.Conversation{ID: "x"}}); !errors.Is(err, kernel.ErrSchedulerClosed) {
 		t.Fatalf("expected ErrSchedulerClosed, got %v", err)
 	}
+}
+
+type fakeEmitter struct {
+	mu     sync.Mutex
+	events []sdk.Event
+	delays []time.Duration
+	err    error
+}
+
+func (f *fakeEmitter) Emit(ctx context.Context, ev sdk.Event) error {
+	f.mu.Lock()
+	f.events = append(f.events, ev)
+	f.mu.Unlock()
+	return f.err
+}
+
+func (f *fakeEmitter) EmitAfter(ctx context.Context, delay time.Duration, ev sdk.Event) error {
+	f.mu.Lock()
+	f.events = append(f.events, ev)
+	f.delays = append(f.delays, delay)
+	f.mu.Unlock()
+	return f.err
+}
+
+func TestTurnEngineDefersEventWithEmitter(t *testing.T) {
+	emitter := &fakeEmitter{}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:     &testkit.FakeLLM{Reply: "不应该调用"},
+		Emitter: emitter,
+		Decider: &fakeDecider{decision: sdk.Decision{
+			Kind:  sdk.DecisionDefer,
+			Defer: &sdk.Deferral{After: 30 * time.Second, MaxAttempts: 1},
+		}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionDefer || len(res.Actions) != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(emitter.events) != 1 || emitter.delays[0] != 30*time.Second {
+		t.Fatalf("expected delayed emit, events=%+v delays=%+v", emitter.events, emitter.delays)
+	}
+	next := emitter.events[0]
+	if next.ID != "e1:defer:1" || next.Meta["defer_attempt"] != "1" || next.Meta["original_event_id"] != "e1" {
+		t.Fatalf("unexpected deferred event: %+v", next)
+	}
+}
+
+func TestTurnEngineDeferMaxAttemptsObserves(t *testing.T) {
+	emitter := &fakeEmitter{}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:     &testkit.FakeLLM{Reply: "不应该调用"},
+		Emitter: emitter,
+		Decider: &fakeDecider{decision: sdk.Decision{
+			Kind:  sdk.DecisionDefer,
+			Defer: &sdk.Deferral{After: time.Second, MaxAttempts: 1},
+		}},
+	})
+	ev := messageEvent()
+	ev.Meta["defer_attempt"] = "1"
+	res, err := engine.Run(context.Background(), ev)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionObserve || res.Decision.Reason != "defer_max_attempts" {
+		t.Fatalf("unexpected decision: %+v", res.Decision)
+	}
+	if len(emitter.events) != 0 {
+		t.Fatalf("max attempts should stop re-emitting: %+v", emitter.events)
+	}
+}
+
+func TestTurnEngineDeferWithoutEmitterObserves(t *testing.T) {
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:     &testkit.FakeLLM{Reply: "ok"},
+		Decider: &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionDefer, Defer: &sdk.Deferral{After: time.Second}}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionObserve || res.Decision.Reason != "defer_unavailable" {
+		t.Fatalf("unexpected decision: %+v", res.Decision)
+	}
+}
+
+type sanitizingOutput struct {
+	blocked string
+}
+
+func (s sanitizingOutput) CheckOutput(ctx context.Context, t *sdk.Turn, reply string) error {
+	if strings.Contains(reply, s.blocked) {
+		return errors.New("blocked output")
+	}
+	return nil
+}
+
+func (s sanitizingOutput) SanitizeOutput(ctx context.Context, t *sdk.Turn, reply string) (string, error) {
+	out := strings.ReplaceAll(reply, s.blocked, "***")
+	if out == reply || strings.Trim(out, "* ") == "" {
+		return "", errors.New("cannot sanitize")
+	}
+	return out, nil
+}
+
+func TestTurnEngineOutputPolicySanitizes(t *testing.T) {
+	sink := &testkit.FakeActionSink{}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:            &testkit.FakeLLM{Reply: "这里有广告内容"},
+		Actions:        sink,
+		OutputPolicies: []sdk.OutputPolicy{sanitizingOutput{blocked: "广告"}},
+		Decider:        &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionReply}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionReply || len(res.Actions) != 1 {
+		t.Fatalf("sanitized reply should still send: %+v", res)
+	}
+	if got := res.Actions[0].Parts[0].Text; got != "这里有***内容" {
+		t.Fatalf("unexpected sanitized text: %q", got)
+	}
+}
+
+type badOnlyOutput struct{}
+
+func (badOnlyOutput) CheckOutput(ctx context.Context, t *sdk.Turn, reply string) error {
+	if reply == "bad" {
+		return errors.New("blocked output")
+	}
+	return nil
+}
+
+func TestTurnEngineOutputPolicyRewritesWithLLM(t *testing.T) {
+	llm := &rewriteLLM{rewrite: "换个说法"}
+	sink := &testkit.FakeActionSink{}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:            llm,
+		Actions:        sink,
+		OutputPolicies: []sdk.OutputPolicy{badOnlyOutput{}},
+		Decider:        &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionReply}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionReply || len(res.Actions) != 1 {
+		t.Fatalf("rewritten reply should be sent: %+v", res)
+	}
+	if got := res.Actions[0].Parts[0].Text; got != "换个说法" {
+		t.Fatalf("unexpected rewritten text: %q", got)
+	}
+	if !llm.called {
+		t.Fatal("expected LLM rewrite call")
+	}
+}
+
+type rewriteLLM struct {
+	called  bool
+	rewrite string
+}
+
+func (l *rewriteLLM) Chat(ctx context.Context, messages []sdk.Message) (string, error) {
+	l.called = true
+	return l.rewrite, nil
+}
+
+func (l *rewriteLLM) Complete(ctx context.Context, messages []sdk.Message, tools []sdk.ToolDefinition) (sdk.Response, error) {
+	return sdk.Response{Content: "bad"}, nil
 }

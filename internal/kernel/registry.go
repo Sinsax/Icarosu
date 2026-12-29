@@ -61,6 +61,9 @@ func singletonConflicts(records map[string]*pluginRecord, order []string) error 
 	renderers := make(map[string]string)
 	responders := make(map[string]string)
 	selectors := make(map[string]string)
+	workingSets := make(map[string]string)
+	emotions := make(map[string]string)
+	learnings := make(map[string]string)
 	for _, id := range order {
 		p := records[id].plugin
 		if _, ok := p.(sdk.Decider); ok {
@@ -86,6 +89,24 @@ func singletonConflicts(records map[string]*pluginRecord, order []string) error 
 				return fmt.Errorf("multiple tool selectors: %q and %q", prev, id)
 			}
 			selectors[""] = id
+		}
+		if _, ok := p.(sdk.WorkingSetProvider); ok {
+			if prev, dup := workingSets[""]; dup {
+				return fmt.Errorf("multiple working set providers: %q and %q", prev, id)
+			}
+			workingSets[""] = id
+		}
+		if _, ok := p.(sdk.EmotionProvider); ok {
+			if prev, dup := emotions[""]; dup {
+				return fmt.Errorf("multiple emotion providers: %q and %q", prev, id)
+			}
+			emotions[""] = id
+		}
+		if _, ok := p.(sdk.LearningProvider); ok {
+			if prev, dup := learnings[""]; dup {
+				return fmt.Errorf("multiple learning providers: %q and %q", prev, id)
+			}
+			learnings[""] = id
 		}
 	}
 	return nil

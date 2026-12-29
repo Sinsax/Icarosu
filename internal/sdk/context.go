@@ -22,6 +22,11 @@ type Turn struct {
 	Decision Decision
 	Actions  []Action
 	Trace    *Trace
+
+	// 认知快照在回合开始时由单例 Provider 注入，只读且允许重建。
+	Working  *WorkingSet
+	Emotion  *EmotionState
+	Learning []LearningItem
 }
 
 // AdapterProvider 让插件暴露一个平台 adapter。
@@ -66,6 +71,11 @@ type Policy interface {
 // OutputPolicy 在 LLM 生成后、发送前检查回复文本。
 type OutputPolicy interface {
 	CheckOutput(ctx context.Context, t *Turn, reply string) error
+}
+
+// OutputSanitizer 是 OutputPolicy 的可选扩展：命中规则时尝试把回复改写为可安全发送的版本。
+type OutputSanitizer interface {
+	SanitizeOutput(ctx context.Context, t *Turn, reply string) (string, error)
 }
 
 // EmitFunc 是 adapter 向内核提交事件的回调。

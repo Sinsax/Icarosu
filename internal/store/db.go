@@ -118,6 +118,12 @@ func (s *Store) migrate() error {
 		{3, v3SchemaStatements()},
 		{4, v4SchemaStatements()},
 		{5, v5SchemaStatements()},
+		{6, v6SchemaStatements()},
+		{7, v7SchemaStatements()},
+	}
+	latest := migrations[len(migrations)-1].version
+	if version > latest {
+		return fmt.Errorf("store schema version %d is newer than supported version %d", version, latest)
 	}
 	for _, m := range migrations {
 		if version >= m.version {

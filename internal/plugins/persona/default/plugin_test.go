@@ -48,3 +48,29 @@ func TestEmptyConfigFallsBackToDefault(t *testing.T) {
 		t.Fatalf("empty config should use default persona, got %+v", blocks)
 	}
 }
+
+func TestReplyStyleBlockByConversationKind(t *testing.T) {
+	p := persona.New().(*persona.Plugin)
+	cases := []struct {
+		kind string
+		want string
+	}{
+		{"group", "群聊"},
+		{"private", "私聊"},
+		{"local", "本地直接对话"},
+	}
+	for _, tc := range cases {
+		blocks, err := p.Provide(context.Background(), &sdk.Turn{Event: sdk.Event{Conversation: sdk.Conversation{Kind: tc.kind}}})
+		if err != nil {
+			t.Fatalf("Provide(%s): %v", tc.kind, err)
+		}
+		if len(blocks) != 2 || blocks[1].Source != "persona.reply_style" || blocks[1].Priority != 30 || !strings.Contains(blocks[1].Content, tc.want) {
+			t.Fatalf("kind %s: unexpected blocks: %+v", tc.kind, blocks)
+		}
+	}
+	// 未知会话类型不追加场景块。
+	blocks, _ := p.Provide(context.Background(), &sdk.Turn{Event: sdk.Event{Conversation: sdk.Conversation{Kind: "channel"}}})
+	if len(blocks) != 1 {
+		t.Fatalf("unknown kind should only return persona: %+v", blocks)
+	}
+}

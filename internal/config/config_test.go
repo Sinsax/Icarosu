@@ -33,6 +33,8 @@ store:
 queue:
   workers: 2
   buffer: 16
+context:
+  max_tokens: 2048
 plugins:
   persona.default:
     name: "测试人格"
@@ -73,6 +75,9 @@ func TestLoadNewConfigAndDefaults(t *testing.T) {
 	}
 	if cfg.Version != 1 || cfg.Log.Level != "debug" || cfg.Queue.Workers != 2 || cfg.Queue.Buffer != 16 {
 		t.Fatalf("unexpected core config: %+v", cfg)
+	}
+	if cfg.Context.MaxTokens != 2048 {
+		t.Fatalf("unexpected context config: %+v", cfg.Context)
 	}
 	if cfg.LLM.Provider != "test" || cfg.LLM.BaseURL != "https://api.example.com/v1" || cfg.LLM.APIKey != "provider-key" || cfg.LLM.Model != "chat-model" {
 		t.Fatalf("unexpected llm: %+v", cfg.LLM)
@@ -264,6 +269,9 @@ func TestDefaultConfigIsValid(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Default should validate: %v", err)
 	}
+	if cfg.Context.MaxTokens != 3000 {
+		t.Fatalf("unexpected default context max tokens: %d", cfg.Context.MaxTokens)
+	}
 	if cfg.LLM.Provider != "deepseek" || cfg.LLM.BaseURL != "https://api.deepseek.com/v1" || cfg.LLM.Model != "deepseek-chat" {
 		t.Fatalf("unexpected default llm: %+v", cfg.LLM)
 	}
@@ -304,5 +312,36 @@ nested:
 	}
 	if secret.APIKey != "***" || secret.AccessToken != "***" || secret.Nested.Token != "***" || secret.Nested.Keep != "visible" {
 		t.Fatalf("plugin secret not redacted: %+v", secret)
+	}
+}
+
+func TestLoadRejectsInvalidContextMaxTokens(t *testing.T) {
+	dir := newConfigDir(t)
+	path := filepath.Join(dir, "core.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read core: %v", err)
+	}
+	writeFile(t, path, strings.Replace(string(raw), "max_tokens: 2048", "max_tokens: 0", 1))
+	if _, err := config.Load(path); err == nil || !strings.Contains(err.Error(), "context.max_tokens") {
+		t.Fatalf("expected context.max_tokens validation error, got %v", err)
+	}
+}
+
+func TestLoadDefaultsContextMaxTokensWhenOmitted(t *testing.T) {
+	dir := newConfigDir(t)
+	path := filepath.Join(dir, "core.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read core: %v", err)
+	}
+	text := strings.Replace(string(raw), "context:\n  max_tokens: 2048\n", "", 1)
+	writeFile(t, path, text)
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Context.MaxTokens != 3000 {
+		t.Fatalf("expected default 3000, got %d", cfg.Context.MaxTokens)
 	}
 }

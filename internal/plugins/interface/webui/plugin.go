@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	_ "embed"
@@ -160,8 +161,11 @@ func (p *Plugin) Handler() http.Handler {
 	mux.HandleFunc("/api/adapters/", p.handleAdapterAction)
 	mux.HandleFunc("/api/tools/schema", p.handleToolSchema)
 	mux.HandleFunc("/api/traces", p.handleTraces)
+	mux.HandleFunc("/api/emotion", p.handleEmotion)
+	mux.HandleFunc("/api/memory/working", p.handleWorkingSet)
+	mux.HandleFunc("/api/learning", p.handleLearning)
 	mux.HandleFunc("/metrics", p.handleMetrics)
-	return p.requestLogger(p.auth(mux))
+	return p.requestLogger(p.securityHeaders(p.auth(mux)))
 }
 
 type statusRecorder struct {
@@ -238,15 +242,45 @@ func isWriteMethod(method string) bool {
 }
 
 func sameOrigin(r *http.Request) bool {
-	origin := r.Header.Get("Origin")
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil {
+	if strings.EqualFold(origin, "null") {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil ||
+		u.Opaque != "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if !strings.EqualFold(u.Scheme, scheme) {
+		return false
+	}
+	originHost, okOrigin := canonicalHostPort(u.Host, scheme)
+	requestHost, okRequest := canonicalHostPort(r.Host, scheme)
+	return okOrigin && okRequest && originHost == requestHost
+}
+
+func canonicalHostPort(hostport, scheme string) (string, bool) {
+	host, port := hostport, ""
+	if parsedHost, parsedPort, err := net.SplitHostPort(hostport); err == nil {
+		host, port = parsedHost, parsedPort
+	} else if strings.Contains(hostport, ":") && !strings.HasPrefix(hostport, "[") {
+		return "", false
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if host == "" {
+		return "", false
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	return host + "|" + port, true
 }
 
 func isLoopbackAddr(addr string) bool {
@@ -266,11 +300,31 @@ func (p *Plugin) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if !requireReadMethod(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write([]byte(indexHTML))
 }
 
+func (p *Plugin) securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Frame-Options", "DENY")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (p *Plugin) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	p.writeJSON(w, p.view.Health(r.Context()))
 }
 
@@ -305,6 +359,9 @@ func (p *Plugin) recentLogs(filter sdk.LogFilter) []sdk.LogEntry {
 }
 
 func (p *Plugin) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	ctx := r.Context()
 	p.writeJSON(w, map[string]any{
 		"health":   p.view.Health(ctx),
@@ -318,14 +375,23 @@ func (p *Plugin) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) handlePlugins(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	p.writeJSON(w, p.view.PluginStatuses())
 }
 
 func (p *Plugin) handleModules(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	p.writeJSON(w, p.moduleReports(r.Context()))
 }
 
 func (p *Plugin) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	q := r.URL.Query()
 	filter := sdk.LogFilter{
 		Limit:  200,
@@ -345,8 +411,7 @@ func (p *Plugin) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) handleAdapters(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !requireReadMethod(w, r) {
 		return
 	}
 	p.writeJSON(w, p.adapterStatuses())
@@ -380,7 +445,7 @@ func (p *Plugin) handleAdapterAction(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			p.logger.Warn("adapter action failed", "adapter", id, "action", parts[1], "error", err)
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeJSONError(w, http.StatusBadRequest, "adapter action failed")
 			return
 		}
 		p.logger.Info("adapter action", "adapter", id, "action", parts[1])
@@ -393,13 +458,14 @@ func (p *Plugin) handleAdapterAction(w http.ResponseWriter, r *http.Request) {
 	if len(parts) == 2 && parts[1] == "config" && (r.Method == http.MethodPut || r.Method == http.MethodPatch) {
 		var patch map[string]any
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&patch); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			p.logger.Warn("adapter config request rejected", "adapter", id, "error", err)
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
 		status, err := ac.UpdateAdapterConfig(r.Context(), id, patch)
 		if err != nil {
 			p.logger.Warn("adapter config update failed", "adapter", id, "error", err)
-			writeJSONError(w, http.StatusBadRequest, err.Error())
+			writeJSONError(w, http.StatusBadRequest, "adapter configuration update failed")
 			return
 		}
 		p.logger.Info("adapter config updated", "adapter", id, "state", status.State)
@@ -419,6 +485,9 @@ func (p *Plugin) adapterStatus(id string) any {
 }
 
 func (p *Plugin) handleToolSchema(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	name := r.URL.Query().Get("name")
 	schema, ok := p.view.ToolSchema(name)
 	if !ok {
@@ -430,6 +499,9 @@ func (p *Plugin) handleToolSchema(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) handleTraces(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	limit := 20
 	if v := r.URL.Query().Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 200 {
@@ -439,7 +511,120 @@ func (p *Plugin) handleTraces(w http.ResponseWriter, r *http.Request) {
 	p.writeJSON(w, p.view.RecentTraces(limit))
 }
 
+func (p *Plugin) cognitiveView(w http.ResponseWriter) (sdk.CognitiveView, bool) {
+	view, ok := p.view.(sdk.CognitiveView)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "cognitive view is not available")
+		return nil, false
+	}
+	return view, true
+}
+
+func requireReadMethod(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	w.Header().Set("Allow", "GET, HEAD")
+	writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+	return false
+}
+
+func (p *Plugin) handleEmotion(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
+	view, ok := p.cognitiveView(w)
+	if !ok {
+		return
+	}
+	convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	if convID == "" {
+		writeJSONError(w, http.StatusBadRequest, "conversation_id is required")
+		return
+	}
+	state, err := view.Emotion(r.Context(), sdk.ConversationID(convID))
+	if err != nil {
+		p.logger.Warn("load emotion failed", "conversation_id", convID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "emotion state is unavailable")
+		return
+	}
+	p.writeJSON(w, state)
+}
+
+func (p *Plugin) handleWorkingSet(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
+	view, ok := p.cognitiveView(w)
+	if !ok {
+		return
+	}
+	convID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
+	if convID == "" {
+		writeJSONError(w, http.StatusBadRequest, "conversation_id is required")
+		return
+	}
+	workingSet, err := view.WorkingSet(r.Context(), sdk.ConversationID(convID))
+	if err != nil {
+		p.logger.Warn("load working set failed", "conversation_id", convID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "working set is unavailable")
+		return
+	}
+	p.writeJSON(w, workingSet)
+}
+
+func validLearningStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "candidate", "active", "pinned", "archived":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Plugin) handleLearning(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
+	view, ok := p.cognitiveView(w)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	scope := strings.TrimSpace(q.Get("scope"))
+	status := strings.ToLower(strings.TrimSpace(q.Get("status")))
+	if status != "" && !validLearningStatus(status) {
+		writeJSONError(w, http.StatusBadRequest, "invalid learning status")
+		return
+	}
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = parsed
+		if limit > 200 {
+			limit = 200
+		}
+	}
+	items, err := view.Learning(r.Context(), scope, status, limit)
+	if err != nil {
+		p.logger.Warn("load learning items failed", "scope", scope, "status", status, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "learning items are unavailable")
+		return
+	}
+	if items == nil {
+		items = []sdk.LearningItem{}
+	}
+	p.writeJSON(w, items)
+}
+
 func (p *Plugin) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	metrics := p.view.Metrics()
 	keys := make([]string, 0, len(metrics))
@@ -453,13 +638,21 @@ func (p *Plugin) handleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Plugin) writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		http.Error(w, fmt.Sprintf("encode: %v", err), http.StatusInternalServerError)
+	var body bytes.Buffer
+	if err := json.NewEncoder(&body).Encode(v); err != nil {
+		p.logger.Error("encode JSON response failed", "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "response encoding failed")
+		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_, _ = w.Write(body.Bytes())
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})

@@ -29,3 +29,22 @@ func TestOutputPolicyBlocksReply(t *testing.T) {
 		t.Fatalf("clean reply rejected: %v", err)
 	}
 }
+
+func TestSanitizeOutputReplacesForbiddenWords(t *testing.T) {
+	p := safety.NewWithConfig(safety.Config{Forbidden: []string{"广告", "Spam"}})
+	sanitizer := p.(sdk.OutputSanitizer)
+	out, err := sanitizer.SanitizeOutput(context.Background(), &sdk.Turn{}, "这里有广告和 spam 内容")
+	if err != nil {
+		t.Fatalf("SanitizeOutput: %v", err)
+	}
+	if out != "这里有***和 *** 内容" {
+		t.Fatalf("unexpected sanitized text: %q", out)
+	}
+	if err := p.(sdk.OutputPolicy).CheckOutput(context.Background(), &sdk.Turn{}, out); err != nil {
+		t.Fatalf("sanitized output should pass policy: %v", err)
+	}
+	// 全部是违禁词时无法降级，返回错误。
+	if _, err := sanitizer.SanitizeOutput(context.Background(), &sdk.Turn{}, "广告广告"); err == nil {
+		t.Fatal("expected error when nothing safe remains")
+	}
+}
