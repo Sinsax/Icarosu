@@ -275,3 +275,76 @@ func v7SchemaStatements() []string {
 			ON learning_items(scope, kind, content)`,
 	}
 }
+
+// v8SchemaStatements 引入记忆类型化、追溯字段、跨表迁移冲突审计表与检索索引结构。
+//
+// 旧库中的交叉类型会在迁移时单向归入正确领域：
+//   - learning_items 的 fact/preference/relationship/event 等迁入 memory_items；
+//   - memory_items 的 expression/jargon/skill 等迁入 learning_items；
+//   - 未知 memory kind 保留为 archived episode，避免静默丢失。
+//
+// 数据搬运、冲突合并/隔离、时间归一和 FTS 回填都放在同一迁移事务的 post 钩子中执行，
+// 避免在 SQL statements 中先删源数据或让触发器与全量回填并发争用 rowid。
+func v8SchemaStatements() []string {
+	return []string{
+		`ALTER TABLE memory_items ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
+		`ALTER TABLE memory_items ADD COLUMN source_event_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE memory_items ADD COLUMN source_message_seq INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE memory_items ADD COLUMN write_source TEXT NOT NULL DEFAULT 'legacy'`,
+		`ALTER TABLE memory_items ADD COLUMN observed_at DATETIME`,
+		`ALTER TABLE memory_items ADD COLUMN updated_at DATETIME`,
+		// 跨表冲突不能静默丢源数据：完整源/目标载荷和合并后载荷都留在此表供审计或恢复。
+		`CREATE TABLE IF NOT EXISTS memory_v8_migration_conflicts (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			direction TEXT NOT NULL,
+			source_table TEXT NOT NULL,
+			source_id TEXT NOT NULL,
+			target_table TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			conflict_type TEXT NOT NULL,
+			source_payload TEXT NOT NULL,
+			target_payload TEXT NOT NULL,
+			merged_payload TEXT NOT NULL,
+			schema_version INTEGER NOT NULL DEFAULT 8,
+			created_at DATETIME NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_v8_conflicts_direction
+			ON memory_v8_migration_conflicts(direction, source_table, source_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_items_recall
+			ON memory_items(scope, status, kind, observed_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_memory_items_observed
+			ON memory_items(observed_at)`,
+	}
+}
+
+const createMemoryItemsFTSAI = `CREATE TRIGGER memory_items_fts_ai AFTER INSERT ON memory_items BEGIN
+	INSERT INTO memory_items_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+END`
+
+const createMemoryItemsFTSAD = `CREATE TRIGGER memory_items_fts_ad AFTER DELETE ON memory_items BEGIN
+	DELETE FROM memory_items_fts WHERE rowid = old.rowid;
+END`
+
+const createMemoryItemsFTSAU = `CREATE TRIGGER memory_items_fts_au AFTER UPDATE OF content, tags ON memory_items BEGIN
+	DELETE FROM memory_items_fts WHERE rowid = old.rowid;
+	INSERT INTO memory_items_fts(rowid, content, tags) VALUES (new.rowid, new.content, new.tags);
+END`
+
+// memoryFTSIndexStatements 返回创建 FTS 表/触发器的语句；迁移与 Rebuild 共用同一套定义。
+func memoryFTSIndexStatements(backfill bool) []string {
+	statements := []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+			content,
+			tags,
+			tokenize='trigram'
+		)`,
+		createMemoryItemsFTSAI,
+		createMemoryItemsFTSAD,
+		createMemoryItemsFTSAU,
+	}
+	if backfill {
+		statements = append(statements, `INSERT INTO memory_items_fts(rowid, content, tags)
+			SELECT rowid, content, tags FROM memory_items`)
+	}
+	return statements
+}

@@ -96,6 +96,15 @@ func sqliteDSN(dsn string) string {
 		}
 		dsn += sep + "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"
 	}
+	// 认知治理事务会先读目标再写业务/审计行；使用 BEGIN IMMEDIATE 在事务起点取得写锁，
+	// 避免多个 deferred 事务同时升级写锁时出现 SQLITE_BUSY_SNAPSHOT。busy_timeout 负责等待。
+	if !strings.Contains(dsn, "_txlock=") {
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		dsn += sep + "_txlock=immediate"
+	}
 	return dsn
 }
 
@@ -112,14 +121,17 @@ func (s *Store) migrate() error {
 	migrations := []struct {
 		version    int
 		statements []string
+		post       func(*sql.Tx) error
 	}{
-		{1, allSchemaStatements()},
-		{2, v2SchemaStatements()},
-		{3, v3SchemaStatements()},
-		{4, v4SchemaStatements()},
-		{5, v5SchemaStatements()},
-		{6, v6SchemaStatements()},
-		{7, v7SchemaStatements()},
+		{1, allSchemaStatements(), nil},
+		{2, v2SchemaStatements(), nil},
+		{3, v3SchemaStatements(), nil},
+		{4, v4SchemaStatements(), nil},
+		{5, v5SchemaStatements(), nil},
+		{6, v6SchemaStatements(), nil},
+		{7, v7SchemaStatements(), nil},
+		{8, v8SchemaStatements(), migrateV8Tx},
+		{9, nil, migrateV9Tx},
 	}
 	latest := migrations[len(migrations)-1].version
 	if version > latest {
@@ -129,7 +141,7 @@ func (s *Store) migrate() error {
 		if version >= m.version {
 			continue
 		}
-		if err := s.applyMigration(m.version, m.statements); err != nil {
+		if err := s.applyMigration(m.version, m.statements, m.post); err != nil {
 			return err
 		}
 		version = m.version
@@ -143,7 +155,7 @@ func (s *Store) migrate() error {
 
 // applyMigration 在单个事务里执行一个版本的 DDL + 版本号写入。
 // 失败会整体回滚，避免留下“迁移到一半”的 schema。
-func (s *Store) applyMigration(version int, statements []string) error {
+func (s *Store) applyMigration(version int, statements []string, post func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("begin migrate v%d: %w", version, err)
@@ -153,6 +165,11 @@ func (s *Store) applyMigration(version int, statements []string) error {
 	for _, stmt := range statements {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("migrate store to v%d: %w", version, err)
+		}
+	}
+	if post != nil {
+		if err := post(tx); err != nil {
+			return fmt.Errorf("post-migrate store to v%d: %w", version, err)
 		}
 	}
 	if _, err := tx.Exec("INSERT INTO schema_version (version) VALUES (?)", version); err != nil {

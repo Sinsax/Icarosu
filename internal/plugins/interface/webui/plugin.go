@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"icarosu/internal/observe"
 	"icarosu/internal/sdk"
@@ -164,6 +165,8 @@ func (p *Plugin) Handler() http.Handler {
 	mux.HandleFunc("/api/emotion", p.handleEmotion)
 	mux.HandleFunc("/api/memory/working", p.handleWorkingSet)
 	mux.HandleFunc("/api/learning", p.handleLearning)
+	mux.HandleFunc("/api/cognition/audits", p.handleCognitiveAudits)
+	mux.HandleFunc("/api/cognition/diagnostics", p.handleDiagnostics)
 	mux.HandleFunc("/metrics", p.handleMetrics)
 	return p.requestLogger(p.securityHeaders(p.auth(mux)))
 }
@@ -575,7 +578,7 @@ func (p *Plugin) handleWorkingSet(w http.ResponseWriter, r *http.Request) {
 
 func validLearningStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "candidate", "active", "pinned", "archived":
+	case "candidate", "active", "pinned", "archived", "superseded", "deleted":
 		return true
 	default:
 		return false
@@ -619,6 +622,128 @@ func (p *Plugin) handleLearning(w http.ResponseWriter, r *http.Request) {
 		items = []sdk.LearningItem{}
 	}
 	p.writeJSON(w, items)
+}
+
+func validAuditQueryText(value string) bool {
+	if len([]rune(strings.TrimSpace(value))) > 256 {
+		return false
+	}
+	for _, r := range value {
+		if r == 0 || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Plugin) handleCognitiveAudits(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
+	view, ok := p.view.(sdk.CognitiveAuditView)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "cognitive audit view is not available")
+		return
+	}
+	q := r.URL.Query()
+	domain := strings.ToLower(strings.TrimSpace(q.Get("domain")))
+	if domain != "" && domain != "memory" && domain != "learning" {
+		writeJSONError(w, http.StatusBadRequest, "invalid cognitive audit domain")
+		return
+	}
+	rawScope := q.Get("scope")
+	if !validAuditQueryText(rawScope) {
+		writeJSONError(w, http.StatusBadRequest, "invalid cognitive audit scope")
+		return
+	}
+	scope := strings.TrimSpace(rawScope)
+	rawTargetID := q.Get("target_id")
+	if !validAuditQueryText(rawTargetID) {
+		writeJSONError(w, http.StatusBadRequest, "invalid cognitive audit target_id")
+		return
+	}
+	targetID := strings.TrimSpace(rawTargetID)
+	var crossScope *bool
+	if raw := strings.TrimSpace(q.Get("cross_scope")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "cross_scope must be a boolean")
+			return
+		}
+		crossScope = &parsed
+	}
+	limit := 50
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = parsed
+		if limit > 200 {
+			limit = 200
+		}
+	}
+	audits, err := view.ListCognitiveAudits(r.Context(), sdk.CognitiveAuditFilter{
+		Domain:     domain,
+		Scope:      scope,
+		TargetID:   targetID,
+		CrossScope: crossScope,
+		Limit:      limit,
+	})
+	if err != nil {
+		p.logger.Warn("load cognitive audits failed", "domain", domain, "scope", scope, "target_id", targetID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "cognitive audits are unavailable")
+		return
+	}
+	if audits == nil {
+		audits = []sdk.CognitiveAudit{}
+	}
+	p.writeJSON(w, audits)
+}
+
+const (
+	defaultDiagnosticAuditLimit = 20
+	maxDiagnosticAuditLimit     = 100
+)
+
+func (p *Plugin) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
+	if !requireReadMethod(w, r) {
+		return
+	}
+	view, ok := p.view.(sdk.DiagnosticView)
+	if !ok {
+		writeJSONError(w, http.StatusNotImplemented, "diagnostic view is not available")
+		return
+	}
+	q := r.URL.Query()
+	rawConversationID := q.Get("conversation_id")
+	if rawConversationID != "" && !validAuditQueryText(rawConversationID) {
+		writeJSONError(w, http.StatusBadRequest, "invalid conversation_id")
+		return
+	}
+	conversationID := strings.TrimSpace(rawConversationID)
+
+	auditLimit := defaultDiagnosticAuditLimit
+	if raw := strings.TrimSpace(q.Get("audit_limit")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "audit_limit must be a positive integer")
+			return
+		}
+		// 上限由 DiagnosticView 统一截断并设置 AuditsTruncated 标记，避免隐式丢失请求上限信息。
+		auditLimit = parsed
+	}
+	snapshot, err := view.DiagnosticSnapshot(r.Context(), sdk.DiagnosticRequest{
+		ConversationID: sdk.ConversationID(conversationID),
+		AuditLimit:     auditLimit,
+	})
+	if err != nil {
+		p.logger.Warn("load diagnostic snapshot failed", "conversation_id_set", conversationID != "", "audit_limit", auditLimit, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "diagnostic snapshot is unavailable")
+		return
+	}
+	p.writeJSON(w, snapshot)
 }
 
 func (p *Plugin) handleMetrics(w http.ResponseWriter, r *http.Request) {

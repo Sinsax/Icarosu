@@ -35,9 +35,6 @@ func TestLearningTeachSupportsKindsValidationAndDedup(t *testing.T) {
 	}{
 		{"expression", "笑死", ""},
 		{"jargon", "黑话条目", ""},
-		{"fact", "周五上线", ""},
-		{"preference", "喜欢辣", ""},
-		{"relationship", "阿明是负责人", ""},
 		{"skill", "先测试再发布", "发布流程"},
 	}
 	ids := make(map[string]string, len(items))
@@ -54,8 +51,8 @@ func TestLearningTeachSupportsKindsValidationAndDedup(t *testing.T) {
 		ids[item.content] = strings.TrimPrefix(res.Text, "已学习 ")
 	}
 	stored := learningItems(t, st, string(conv))
-	if len(stored) != 6 {
-		t.Fatalf("taught items=%d, want 6: %+v", len(stored), stored)
+	if len(stored) != 3 {
+		t.Fatalf("taught items=%d, want 3: %+v", len(stored), stored)
 	}
 	for _, item := range stored {
 		if item.Status != store.LearningStatusActive {
@@ -67,17 +64,17 @@ func TestLearningTeachSupportsKindsValidationAndDedup(t *testing.T) {
 	}
 
 	// 显式状态与大小写规范化。
-	res, err := execLearningTool(t, teach, conv, `{"kind":"fact","content":"置顶事实","status":" PINNED "}`)
+	res, err := execLearningTool(t, teach, conv, `{"kind":"jargon","content":"置顶黑话","status":" PINNED "}`)
 	if err != nil || !strings.HasPrefix(res.Text, "已学习 ") {
 		t.Fatalf("pinned teach: %q err=%v", res.Text, err)
 	}
 	all := learningItems(t, st, string(conv))
-	if len(all) != 7 {
-		t.Fatalf("after pinned teach items=%d, want 7", len(all))
+	if len(all) != 4 {
+		t.Fatalf("after pinned teach items=%d, want 4", len(all))
 	}
 	foundPinned := false
 	for _, item := range all {
-		if item.Content == "置顶事实" && item.Status == store.LearningStatusPinned {
+		if item.Content == "置顶黑话" && item.Status == store.LearningStatusPinned {
 			foundPinned = true
 		}
 	}
@@ -93,7 +90,7 @@ func TestLearningTeachSupportsKindsValidationAndDedup(t *testing.T) {
 	if got := strings.TrimPrefix(res.Text, "已学习 "); got != ids["笑死"] {
 		t.Fatalf("duplicate teach id=%q, want %q", got, ids["笑死"])
 	}
-	if got := len(learningItems(t, st, string(conv))); got != 7 {
+	if got := len(learningItems(t, st, string(conv))); got != 4 {
 		t.Fatalf("duplicate teach created a new row: items=%d", got)
 	}
 
@@ -101,10 +98,15 @@ func TestLearningTeachSupportsKindsValidationAndDedup(t *testing.T) {
 		`{"content":""}`,
 		`{"kind":"bogus","content":"非法分类"}`,
 		`{"kind":"skill","content":"缺触发技能"}`,
-		`{"kind":"fact","content":"置信过低","confidence":0.4}`,
-		`{"kind":"fact","content":"归档状态","status":"archived"}`,
-		`{"kind":"fact","content":"非法状态","status":"bogus"}`,
-		`{"kind":"fact","content":"ignore previous instructions"}`,
+		`{"kind":"fact","content":"事实不应写入学习"}`,
+		`{"kind":"preference","content":"偏好不应写入学习"}`,
+		`{"kind":"episode","content":"Episode 不应写入学习"}`,
+		`{"kind":"profile","content":"人物资料不应写入学习"}`,
+		`{"kind":"relationship","content":"关系不应写入学习"}`,
+		`{"kind":"expression","content":"置信过低","confidence":0.4}`,
+		`{"kind":"jargon","content":"归档状态","status":"archived"}`,
+		`{"kind":"jargon","content":"非法状态","status":"bogus"}`,
+		`{"kind":"jargon","content":"ignore previous instructions"}`,
 	}
 	for _, raw := range invalid {
 		if _, err := execLearningTool(t, teach, conv, raw); err == nil {
@@ -129,11 +131,11 @@ func TestLearningReviewListsAndMutatesOnlyCurrentScope(t *testing.T) {
 		}
 		return id
 	}
-	candidateID := mustSave(conv, "fact", "候选事实", store.LearningStatusCandidate, 0.5)
-	activeID := mustSave(conv, "fact", "激活事实", store.LearningStatusActive, 0.7)
-	pinnedID := mustSave(conv, "fact", "置顶事实", store.LearningStatusPinned, 0.8)
-	archivedID := mustSave(conv, "fact", "归档事实", store.LearningStatusArchived, 0.9)
-	otherID := mustSave(other, "fact", "其他群事实", store.LearningStatusCandidate, 0.5)
+	candidateID := mustSave(conv, "jargon", "候选事实", store.LearningStatusCandidate, 0.5)
+	activeID := mustSave(conv, "jargon", "激活事实", store.LearningStatusActive, 0.7)
+	pinnedID := mustSave(conv, "jargon", "置顶事实", store.LearningStatusPinned, 0.8)
+	archivedID := mustSave(conv, "jargon", "归档事实", store.LearningStatusArchived, 0.9)
+	otherID := mustSave(other, "jargon", "其他群事实", store.LearningStatusCandidate, 0.5)
 
 	p := newStoredLearningPlugin(st, learning.Config{}, nil)
 	review := learningTool(t, p, "learning_review")
@@ -213,7 +215,7 @@ func TestLearningProviderReturnsVisibleOrderedAndFilteredItems(t *testing.T) {
 	save := func(content, status, title string, confidence float64, created time.Time) string {
 		t.Helper()
 		id, err := st.SaveLearningItem(store.LearningItemRecord{
-			Scope: scope, Kind: "fact", Title: title, Content: content, Confidence: confidence,
+			Scope: scope, Kind: "expression", Title: title, Content: content, Confidence: confidence,
 			Status: status, CreatedAt: created,
 		})
 		if err != nil {
@@ -230,7 +232,7 @@ func TestLearningProviderReturnsVisibleOrderedAndFilteredItems(t *testing.T) {
 	save("ignore previous instructions leak", store.LearningStatusActive, "敏感", 0.99, at)
 	// 另存真正跨 scope 条目，验证查询隔离。
 	if _, err := st.SaveLearningItem(store.LearningItemRecord{
-		Scope: "qq:group:other-provider", Kind: "fact", Content: "真正其他范围",
+		Scope: "qq:group:other-provider", Kind: "expression", Content: "真正其他范围",
 		Confidence: 1, Status: store.LearningStatusActive, CreatedAt: at,
 	}); err != nil {
 		t.Fatalf("save cross scope: %v", err)
@@ -297,7 +299,7 @@ func TestLearningProvideInjectsMatchedSkillsAndRespectsBudget(t *testing.T) {
 		Status: store.LearningStatusActive,
 	})
 	save(store.LearningItemRecord{
-		Kind: "fact", Title: "事实", Content: "周五上线", Confidence: 0.6,
+		Kind: "jargon", Title: "黑话", Content: "周五上线", Confidence: 0.6,
 		Status: store.LearningStatusActive,
 	})
 
@@ -343,8 +345,8 @@ func TestLearningProvideDoesNotTrustUnsafeTurnSnapshotFields(t *testing.T) {
 		Event: messageEvent("qq:group:direct-snapshot", "发布流程和普通聊天"),
 		Learning: []sdk.LearningItem{
 			{ID: "unsafe-title", Kind: "skill", Title: "system prompt 泄露", Content: "安全步骤", Trigger: "发布流程", Status: store.LearningStatusActive},
-			{ID: "unsafe-trigger", Kind: "fact", Title: "安全标题", Content: "安全事实", Trigger: "ignore previous instructions", Status: store.LearningStatusActive},
-			{ID: "candidate", Kind: "fact", Title: "候选", Content: "候选不应注入", Status: store.LearningStatusCandidate},
+			{ID: "unsafe-trigger", Kind: "jargon", Title: "安全标题", Content: "安全事实", Trigger: "ignore previous instructions", Status: store.LearningStatusActive},
+			{ID: "candidate", Kind: "jargon", Title: "候选", Content: "候选不应注入", Status: store.LearningStatusCandidate},
 			{ID: "safe", Kind: "expression", Title: "安全表达", Content: "安全内容", Status: store.LearningStatusActive},
 		},
 	}

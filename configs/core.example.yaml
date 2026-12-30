@@ -49,9 +49,17 @@ plugins:
 
   drive.attention:
     keywords: ["伊卡洛斯", "icarosu"]
+    # off 保持旧行为；shadow 记录 v2 假设决策；active 执行冷却/连续上限/窗口预算
+    mode: "off"
     random_probability: 0.02
     # 群聊随机插话冷却时间（秒）；冷却期内命中随机概率时延迟重试
     random_cooldown_seconds: 60
+    max_consecutive_proactive_replies: 2
+    proactive_streak_reset_seconds: 600
+    proactive_window_seconds: 300
+    proactive_window_budget: 5
+    max_defer_attempts: 3
+    random_seed: 0
 
   drive.emotion:
     fast_track: true

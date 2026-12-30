@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"icarosu/internal/logger"
 	"icarosu/internal/plugins/interface/webui"
@@ -411,6 +412,34 @@ func (v *fakeCognitiveView) Learning(ctx context.Context, scope, status string, 
 	return v.learning, v.learningErr
 }
 
+type fakeCognitiveAuditView struct {
+	*fakeCognitiveView
+	audits     []sdk.CognitiveAudit
+	auditErr   error
+	auditCalls int
+	lastFilter sdk.CognitiveAuditFilter
+}
+
+func (v *fakeCognitiveAuditView) ListCognitiveAudits(ctx context.Context, filter sdk.CognitiveAuditFilter) ([]sdk.CognitiveAudit, error) {
+	v.auditCalls++
+	v.lastFilter = filter
+	return v.audits, v.auditErr
+}
+
+type fakeDiagnosticView struct {
+	fakeView
+	snapshot        sdk.DiagnosticSnapshot
+	diagnosticErr   error
+	diagnosticCalls int
+	lastRequest     sdk.DiagnosticRequest
+}
+
+func (v *fakeDiagnosticView) DiagnosticSnapshot(ctx context.Context, req sdk.DiagnosticRequest) (sdk.DiagnosticSnapshot, error) {
+	v.diagnosticCalls++
+	v.lastRequest = req
+	return v.snapshot, v.diagnosticErr
+}
+
 type encodeFailView struct{ fakeView }
 
 func (encodeFailView) RecentLogs(filter sdk.LogFilter) []sdk.LogEntry {
@@ -490,6 +519,12 @@ func TestWebUICognitiveEndpoints(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "[]" {
 		t.Fatalf("nil learning items must encode as []: status=%d body=%q", resp.StatusCode, body)
 	}
+	for _, status := range []string{"superseded", "deleted"} {
+		resp, body = doRequest(t, http.MethodGet, srv.URL+"/api/learning?status="+status, "secret", "", "")
+		if resp.StatusCode != http.StatusOK || v.lastStatus != status {
+			t.Fatalf("GET learning status=%s: status=%d body=%s last=%q", status, resp.StatusCode, body, v.lastStatus)
+		}
+	}
 
 	for _, path := range []string{
 		"/api/emotion",
@@ -511,7 +546,7 @@ func TestWebUICognitiveEndpointsRejectUnsupportedMethods(t *testing.T) {
 	srv := httptest.NewServer(p.Handler())
 	defer srv.Close()
 
-	for _, path := range []string{"/api/emotion?conversation_id=c", "/api/memory/working?conversation_id=c", "/api/learning"} {
+	for _, path := range []string{"/api/emotion?conversation_id=c", "/api/memory/working?conversation_id=c", "/api/learning", "/api/cognition/audits", "/api/cognition/diagnostics"} {
 		resp, body := doRequest(t, http.MethodPost, srv.URL+path, "secret", srv.URL, `{}`)
 		if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET, HEAD" {
 			t.Fatalf("POST %s: status=%d allow=%q body=%s", path, resp.StatusCode, resp.Header.Get("Allow"), body)
@@ -532,6 +567,348 @@ func TestWebUICognitiveEndpointsUnavailable(t *testing.T) {
 		if resp.StatusCode != http.StatusNotImplemented || !strings.Contains(string(body), "cognitive view is not available") {
 			t.Fatalf("GET %s: status=%d body=%s", path, resp.StatusCode, body)
 		}
+	}
+	resp, body := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits", "secret", "", "")
+	if resp.StatusCode != http.StatusNotImplemented || !strings.Contains(string(body), "cognitive audit view is not available") {
+		t.Fatalf("GET cognitive audits without view: status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestWebUICognitiveAuditsEndpoint(t *testing.T) {
+	v := &fakeCognitiveAuditView{
+		fakeCognitiveView: &fakeCognitiveView{},
+		audits: []sdk.CognitiveAudit{{
+			ID:         7,
+			Domain:     "learning",
+			Action:     "learning.correct",
+			Scope:      "scope-1",
+			TargetID:   "target-1",
+			ActorRef:   "abcdef123456",
+			Reason:     "<script>alert(1)</script>",
+			CrossScope: true,
+			CreatedAt:  time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		}},
+	}
+	p := webui.NewWithConfig(v, webui.Config{Addr: "127.0.0.1:0", Token: "secret"}, nil).(*webui.Plugin)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	resp, body := doRequest(t, http.MethodGet,
+		srv.URL+"/api/cognition/audits?domain=%20Learning%20&scope=%20scope-1%20&target_id=%20target-1%20&cross_scope=true&limit=999",
+		"secret", "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET cognitive audits: status=%d body=%s", resp.StatusCode, body)
+	}
+	var audits []sdk.CognitiveAudit
+	if err := json.Unmarshal(body, &audits); err != nil || len(audits) != 1 || audits[0].ID != 7 || audits[0].Scope != "scope-1" {
+		t.Fatalf("unexpected audits: %+v err=%v body=%s", audits, err, body)
+	}
+	if v.lastFilter.Domain != "learning" || v.lastFilter.Scope != "scope-1" || v.lastFilter.TargetID != "target-1" || v.lastFilter.Limit != 200 {
+		t.Fatalf("unexpected audit filter: %+v", v.lastFilter)
+	}
+	if v.lastFilter.CrossScope == nil || !*v.lastFilter.CrossScope {
+		t.Fatalf("expected cross_scope=true filter, got %+v", v.lastFilter.CrossScope)
+	}
+	if strings.Contains(string(body), "<script>") {
+		t.Fatalf("audit JSON must escape HTML-sensitive values: %s", body)
+	}
+	for header, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+		"X-Frame-Options":        "DENY",
+		"Cache-Control":          "no-store",
+		"Content-Type":           "application/json; charset=utf-8",
+	} {
+		if got := resp.Header.Get(header); got != want {
+			t.Fatalf("%s = %q, want %q", header, got, want)
+		}
+	}
+
+	v.audits = nil
+	resp, body = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits", "secret", "", "")
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "[]" {
+		t.Fatalf("nil audits must encode as []: status=%d body=%q", resp.StatusCode, body)
+	}
+	if v.lastFilter.Limit != 50 || v.lastFilter.Domain != "" || v.lastFilter.Scope != "" || v.lastFilter.TargetID != "" || v.lastFilter.CrossScope != nil {
+		t.Fatalf("unexpected audit defaults: %+v", v.lastFilter)
+	}
+
+	resp, body = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits?cross_scope=false", "secret", "", "")
+	if resp.StatusCode != http.StatusOK || v.lastFilter.CrossScope == nil || *v.lastFilter.CrossScope {
+		t.Fatalf("expected cross_scope=false filter: status=%d body=%s filter=%+v", resp.StatusCode, body, v.lastFilter)
+	}
+
+	getResp, getBody := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits?domain=memory&limit=5", "secret", "", "")
+	headResp, headBody := doRequest(t, http.MethodHead, srv.URL+"/api/cognition/audits?domain=memory&limit=5", "secret", "", "")
+	if getResp.StatusCode != http.StatusOK || headResp.StatusCode != getResp.StatusCode {
+		t.Fatalf("GET/HEAD status mismatch: GET=%d HEAD=%d", getResp.StatusCode, headResp.StatusCode)
+	}
+	if len(headBody) != 0 {
+		t.Fatalf("HEAD must not return a body: %q", headBody)
+	}
+	for _, header := range []string{"Content-Type", "Cache-Control", "X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"} {
+		if getResp.Header.Get(header) != headResp.Header.Get(header) {
+			t.Fatalf("GET/HEAD %s mismatch: GET=%q HEAD=%q", header, getResp.Header.Get(header), headResp.Header.Get(header))
+		}
+	}
+	if strings.TrimSpace(string(getBody)) != "[]" {
+		t.Fatalf("unexpected GET audit body: %q", getBody)
+	}
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/api/cognition/audits?domain=super-secret-domain", "invalid cognitive audit domain"},
+		{"/api/cognition/audits?scope=" + strings.Repeat("a", 257), "invalid cognitive audit scope"},
+		{"/api/cognition/audits?scope=bad%00scope", "invalid cognitive audit scope"},
+		{"/api/cognition/audits?scope=%0A", "invalid cognitive audit scope"},
+		{"/api/cognition/audits?target_id=" + strings.Repeat("a", 257), "invalid cognitive audit target_id"},
+		{"/api/cognition/audits?target_id=bad%00id", "invalid cognitive audit target_id"},
+		{"/api/cognition/audits?target_id=id%0D", "invalid cognitive audit target_id"},
+		{"/api/cognition/audits?limit=0", "limit must be a positive integer"},
+		{"/api/cognition/audits?limit=-1", "limit must be a positive integer"},
+		{"/api/cognition/audits?limit=abc", "limit must be a positive integer"},
+		{"/api/cognition/audits?cross_scope=maybe", "cross_scope must be a boolean"},
+		{"/api/cognition/audits?cross_scope=yes", "cross_scope must be a boolean"},
+	} {
+		resp, body = doRequest(t, http.MethodGet, srv.URL+tc.path, "secret", "", "")
+		var got map[string]string
+		if err := json.Unmarshal(body, &got); err != nil || resp.StatusCode != http.StatusBadRequest || got["error"] != tc.want {
+			t.Fatalf("GET %s: status=%d body=%s err=%v", tc.path, resp.StatusCode, body, err)
+		}
+		if strings.Contains(string(body), "super-secret-domain") || strings.Contains(string(body), strings.Repeat("a", 32)) {
+			t.Fatalf("invalid query input leaked in error for %s: %s", tc.path, body)
+		}
+	}
+
+	resp, _ = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits", "", "", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token must be 401: %d", resp.StatusCode)
+	}
+	resp, _ = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits", "wrong", "", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token must be 401: %d", resp.StatusCode)
+	}
+	getBadResp, _ := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits?limit=0", "secret", "", "")
+	headBadResp, headBadBody := doRequest(t, http.MethodHead, srv.URL+"/api/cognition/audits?limit=0", "secret", "", "")
+	if getBadResp.StatusCode != http.StatusBadRequest || headBadResp.StatusCode != getBadResp.StatusCode || len(headBadBody) != 0 {
+		t.Fatalf("GET/HEAD invalid query mismatch: GET=%d HEAD=%d body=%q", getBadResp.StatusCode, headBadResp.StatusCode, headBadBody)
+	}
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		resp, _ = doRequest(t, method, srv.URL+"/api/cognition/audits", "secret", srv.URL, `{}`)
+		if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET, HEAD" {
+			t.Fatalf("%s cognitive audits must be 405 with Allow: status=%d allow=%q", method, resp.StatusCode, resp.Header.Get("Allow"))
+		}
+	}
+}
+
+func TestWebUICognitiveAuditInternalErrorDoesNotLeak(t *testing.T) {
+	secret := "internal-secret-audit-db-path-/private/core.db"
+	v := &fakeCognitiveAuditView{
+		fakeCognitiveView: &fakeCognitiveView{},
+		auditErr:          errors.New(secret),
+	}
+	p := webui.NewWithConfig(v, webui.Config{Addr: "127.0.0.1:0", Token: "secret"}, nil).(*webui.Plugin)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	resp, body := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/audits?domain=memory", "secret", "", "")
+	var got map[string]string
+	if err := json.Unmarshal(body, &got); err != nil || resp.StatusCode != http.StatusInternalServerError ||
+		got["error"] != "cognitive audits are unavailable" || strings.Contains(string(body), secret) {
+		t.Fatalf("audit error leaked or malformed: status=%d body=%s err=%v", resp.StatusCode, body, err)
+	}
+}
+
+func TestWebUICognitiveDiagnosticsEndpoint(t *testing.T) {
+	generatedAt := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	v := &fakeDiagnosticView{
+		fakeView: fakeView{},
+		snapshot: sdk.DiagnosticSnapshot{
+			GeneratedAt:  generatedAt,
+			ScopeRef:     "scope_abc123",
+			HealthStatus: "degraded",
+			Metrics:      map[string]int64{"summary_failures_total": 2, "memory_recall_zero_total": 1},
+			Summary:      &sdk.SummaryHealth{SchemaVersion: 1, SummaryUpTo: 42, LastFailureCode: "timeout"},
+			LatestTrace: &sdk.DiagnosticTrace{
+				TurnRef:         "turn_abc123",
+				ConversationRef: "conv_abc123",
+				ActorRef:        "actor_abc123",
+				Decision:        sdk.DecisionReply,
+				Attention:       &sdk.TraceAttention{Mode: "shadow", FinalDecision: sdk.DecisionReply, WouldDecision: sdk.DecisionReply},
+				MemoryRecall: &sdk.TraceMemoryRecall{
+					QueryHash:  "qhash",
+					Candidates: []sdk.TraceMemoryCandidate{{ID: "mem-1", Selected: true, FilterReason: "<script>alert(1)</script>"}},
+				},
+			},
+			Audits: []sdk.CognitiveAudit{{
+				ID:       9,
+				Domain:   "memory",
+				Action:   "memory.correct",
+				Reason:   "<script>alert(1)</script>",
+				ActorRef: "actor_abc123",
+			}},
+			Omitted:   []string{"chat_body"},
+			Missing:   []string{"latest_trace"},
+			Truncated: true,
+		},
+	}
+	p := webui.NewWithConfig(v, webui.Config{Addr: "127.0.0.1:0", Token: "secret"}, nil).(*webui.Plugin)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	resp, body := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics", "secret", "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET diagnostics: status=%d body=%s", resp.StatusCode, body)
+	}
+	var got sdk.DiagnosticSnapshot
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode diagnostic snapshot: %v body=%s", err, body)
+	}
+	if !got.GeneratedAt.Equal(generatedAt) || got.HealthStatus != "degraded" || len(got.Audits) != 1 ||
+		got.LatestTrace == nil || got.LatestTrace.Attention == nil || got.LatestTrace.MemoryRecall == nil {
+		t.Fatalf("unexpected diagnostic snapshot: %+v", got)
+	}
+	if v.lastRequest.ConversationID != "" || v.lastRequest.AuditLimit != 20 {
+		t.Fatalf("default diagnostic request = %+v, want empty conversation and limit 20", v.lastRequest)
+	}
+	if strings.Contains(string(body), "<script>") {
+		t.Fatalf("diagnostic JSON must escape HTML-sensitive values: %s", body)
+	}
+	for header, want := range map[string]string{
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "no-referrer",
+		"X-Frame-Options":        "DENY",
+		"Cache-Control":          "no-store",
+		"Content-Type":           "application/json; charset=utf-8",
+	} {
+		if h := resp.Header.Get(header); h != want {
+			t.Fatalf("%s = %q, want %q", header, h, want)
+		}
+	}
+
+	resp, body = doRequest(t, http.MethodGet,
+		srv.URL+"/api/cognition/diagnostics?conversation_id=%20conv-diag%20&audit_limit=25", "secret", "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET filtered diagnostics: status=%d body=%s", resp.StatusCode, body)
+	}
+	if v.lastRequest.ConversationID != "conv-diag" || v.lastRequest.AuditLimit != 25 {
+		t.Fatalf("filtered diagnostic request = %+v", v.lastRequest)
+	}
+
+	resp, body = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics?audit_limit=999", "secret", "", "")
+	if resp.StatusCode != http.StatusOK || v.lastRequest.AuditLimit != 999 {
+		t.Fatalf("audit_limit must be passed through for view-side truncation marker: status=%d request=%+v body=%s", resp.StatusCode, v.lastRequest, body)
+	}
+
+	getResp, getBody := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics?audit_limit=5", "secret", "", "")
+	headResp, headBody := doRequest(t, http.MethodHead, srv.URL+"/api/cognition/diagnostics?audit_limit=5", "secret", "", "")
+	if getResp.StatusCode != headResp.StatusCode || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET/HEAD status mismatch: GET=%d HEAD=%d", getResp.StatusCode, headResp.StatusCode)
+	}
+	if len(headBody) != 0 {
+		t.Fatalf("HEAD must not return a body: %q", headBody)
+	}
+	for _, header := range []string{"Content-Type", "Cache-Control", "X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"} {
+		if getResp.Header.Get(header) != headResp.Header.Get(header) {
+			t.Fatalf("GET/HEAD %s mismatch: GET=%q HEAD=%q", header, getResp.Header.Get(header), headResp.Header.Get(header))
+		}
+	}
+	if !strings.Contains(string(getBody), "scope_abc123") {
+		t.Fatalf("unexpected GET diagnostics body: %s", getBody)
+	}
+
+	invalidSecret := "super-secret-diagnostic-query"
+	for _, tc := range []struct {
+		path string
+		want string
+		leak string
+	}{
+		{"/api/cognition/diagnostics?conversation_id=" + strings.Repeat("a", 257), "invalid conversation_id", strings.Repeat("a", 32)},
+		{"/api/cognition/diagnostics?conversation_id=" + strings.Repeat(invalidSecret, 12), "invalid conversation_id", invalidSecret},
+		{"/api/cognition/diagnostics?conversation_id=bad%00id", "invalid conversation_id", "bad"},
+		{"/api/cognition/diagnostics?conversation_id=bad%0Aid", "invalid conversation_id", "bad"},
+		{"/api/cognition/diagnostics?conversation_id=bad%09id", "invalid conversation_id", "bad"},
+		{"/api/cognition/diagnostics?audit_limit=0", "audit_limit must be a positive integer", "0"},
+		{"/api/cognition/diagnostics?audit_limit=-1", "audit_limit must be a positive integer", "-1"},
+		{"/api/cognition/diagnostics?audit_limit=abc", "audit_limit must be a positive integer", "abc"},
+		{"/api/cognition/diagnostics?audit_limit=1.5", "audit_limit must be a positive integer", "1.5"},
+	} {
+		resp, body = doRequest(t, http.MethodGet, srv.URL+tc.path, "secret", "", "")
+		var gotErr map[string]string
+		if err := json.Unmarshal(body, &gotErr); err != nil || resp.StatusCode != http.StatusBadRequest || gotErr["error"] != tc.want {
+			t.Fatalf("GET %s: status=%d body=%s err=%v", tc.path, resp.StatusCode, body, err)
+		}
+		if strings.Contains(string(body), tc.leak) {
+			t.Fatalf("invalid query input %q leaked in error for %s: %s", tc.leak, tc.path, body)
+		}
+	}
+
+	getBadResp, _ := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics?audit_limit=0", "secret", "", "")
+	headBadResp, headBadBody := doRequest(t, http.MethodHead, srv.URL+"/api/cognition/diagnostics?audit_limit=0", "secret", "", "")
+	if getBadResp.StatusCode != http.StatusBadRequest || headBadResp.StatusCode != getBadResp.StatusCode || len(headBadBody) != 0 {
+		t.Fatalf("GET/HEAD invalid query mismatch: GET=%d HEAD=%d body=%q", getBadResp.StatusCode, headBadResp.StatusCode, headBadBody)
+	}
+
+	resp, _ = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics", "", "", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("missing token must be 401: %d", resp.StatusCode)
+	}
+	resp, _ = doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics", "wrong", "", "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong token must be 401: %d", resp.StatusCode)
+	}
+
+	callsBefore := v.diagnosticCalls
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		resp, body = doRequest(t, method, srv.URL+"/api/cognition/diagnostics", "secret", srv.URL, `{}`)
+		if resp.StatusCode != http.StatusMethodNotAllowed || resp.Header.Get("Allow") != "GET, HEAD" ||
+			!strings.Contains(string(body), "method not allowed") {
+			t.Fatalf("%s diagnostics must be 405 with Allow: status=%d allow=%q body=%s", method, resp.StatusCode, resp.Header.Get("Allow"), body)
+		}
+	}
+	if v.diagnosticCalls != callsBefore {
+		t.Fatalf("rejected write methods must not call DiagnosticView: calls=%d want=%d", v.diagnosticCalls, callsBefore)
+	}
+	resp, _ = doRequest(t, http.MethodPost, srv.URL+"/api/cognition/diagnostics", "secret", "http://evil.example", `{}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin write must be rejected by same-origin boundary: %d", resp.StatusCode)
+	}
+
+	open := webui.NewWithConfig(&fakeDiagnosticView{fakeView: fakeView{}}, webui.Config{Addr: "127.0.0.1:0"}, nil).(*webui.Plugin)
+	openSrv := httptest.NewServer(open.Handler())
+	defer openSrv.Close()
+	resp, _ = doRequest(t, http.MethodGet, openSrv.URL+"/api/cognition/diagnostics", "", "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("tokenless loopback GET diagnostics must stay available: %d", resp.StatusCode)
+	}
+	resp, _ = doRequest(t, http.MethodPost, openSrv.URL+"/api/cognition/diagnostics", "", openSrv.URL, `{}`)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("tokenless loopback POST diagnostics must be 403: %d", resp.StatusCode)
+	}
+}
+
+func TestWebUICognitiveDiagnosticsUnavailableAndInternalError(t *testing.T) {
+	p := webui.NewWithConfig(fakeView{}, webui.Config{Addr: "127.0.0.1:0", Token: "secret"}, nil).(*webui.Plugin)
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+	resp, body := doRequest(t, http.MethodGet, srv.URL+"/api/cognition/diagnostics", "secret", "", "")
+	if resp.StatusCode != http.StatusNotImplemented ||
+		!strings.Contains(string(body), "diagnostic view is not available") {
+		t.Fatalf("GET diagnostics without view: status=%d body=%s", resp.StatusCode, body)
+	}
+
+	secret := "internal-secret-diagnostic-db-path-/private/core.db"
+	v := &fakeDiagnosticView{fakeView: fakeView{}, diagnosticErr: errors.New(secret)}
+	ep := webui.NewWithConfig(v, webui.Config{Addr: "127.0.0.1:0", Token: "secret"}, nil).(*webui.Plugin)
+	esrv := httptest.NewServer(ep.Handler())
+	defer esrv.Close()
+	resp, body = doRequest(t, http.MethodGet, esrv.URL+"/api/cognition/diagnostics", "secret", "", "")
+	var gotErr map[string]string
+	if err := json.Unmarshal(body, &gotErr); err != nil || resp.StatusCode != http.StatusInternalServerError ||
+		gotErr["error"] != "diagnostic snapshot is unavailable" || strings.Contains(string(body), secret) {
+		t.Fatalf("diagnostic error leaked or malformed: status=%d body=%s err=%v", resp.StatusCode, body, err)
 	}
 }
 
@@ -685,7 +1062,7 @@ func TestWebUISecurityHeadersAndReadMethods(t *testing.T) {
 
 	readPaths := []string{
 		"/api/status", "/api/plugins", "/api/modules", "/api/logs", "/api/adapters",
-		"/api/tools/schema?name=x", "/api/traces", "/metrics",
+		"/api/tools/schema?name=x", "/api/traces", "/api/cognition/audits", "/api/cognition/diagnostics", "/metrics",
 	}
 	for _, path := range readPaths {
 		resp, body := doRequest(t, http.MethodPost, srv.URL+path, "secret", srv.URL, `{}`)

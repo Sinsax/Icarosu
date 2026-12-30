@@ -4,8 +4,10 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"icarosu/internal/config"
+	"icarosu/internal/sdk"
 	"icarosu/internal/store"
 )
 
@@ -24,17 +26,23 @@ func TestAdminViewLearningAndMemoryRecallReviewQueries(t *testing.T) {
 		t.Fatalf("SaveLearningItem A: %v", err)
 	}
 	if _, err := st.SaveLearningItem(store.LearningItemRecord{
-		Scope: "scope:b", Kind: "fact", Title: "B", Content: "beta fact", Status: "active", Confidence: 0.8,
+		Scope: "scope:b", Kind: "jargon", Title: "B", Content: "beta jargon", Status: "active", Confidence: 0.8,
 	}); err != nil {
 		t.Fatalf("SaveLearningItem B: %v", err)
 	}
+	observedA := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	observedB := time.Date(2026, 6, 3, 10, 0, 0, 0, time.UTC)
 	if _, err := st.SaveMemoryItem(store.MemoryItemRecord{
 		Scope: "scope:a", Kind: "fact", Content: "deploy alpha", Strength: 0.9, Confidence: 0.8, Tags: []string{"deploy"},
+		Status: store.MemoryStatusActive, SourceEventID: "evt-a", SourceMessageSeq: 7, WriteSource: "explicit",
+		CreatedAt: observedA, ObservedAt: observedA, UpdatedAt: observedA,
 	}); err != nil {
 		t.Fatalf("SaveMemoryItem A: %v", err)
 	}
 	if _, err := st.SaveMemoryItem(store.MemoryItemRecord{
 		Scope: "scope:b", Kind: "fact", Content: "deploy beta", Strength: 0.5, Confidence: 0.7, Tags: []string{"deploy"},
+		Status: store.MemoryStatusArchived, SourceEventID: "evt-b", SourceMessageSeq: 9, WriteSource: "explicit",
+		CreatedAt: observedB, ObservedAt: observedB, UpdatedAt: observedB,
 	}); err != nil {
 		t.Fatalf("SaveMemoryItem B: %v", err)
 	}
@@ -58,5 +66,29 @@ func TestAdminViewLearningAndMemoryRecallReviewQueries(t *testing.T) {
 	scoped, err := view.RecallMemories(ctx, " scope:b ", "deploy", " fact ", 999)
 	if err != nil || len(scoped) != 1 || scoped[0].Scope != "scope:b" {
 		t.Fatalf("scoped recall: items=%+v err=%v", scoped, err)
+	}
+
+	active, err := view.RecallMemoriesFiltered(ctx, sdk.MemoryRecallFilter{
+		Query: "deploy", Kind: "fact", Status: store.MemoryStatusActive, Limit: 10,
+	})
+	if err != nil || len(active) != 1 || active[0].Scope != "scope:a" {
+		t.Fatalf("active filtered recall: items=%+v err=%v", active, err)
+	}
+	if active[0].Status != store.MemoryStatusActive || active[0].SourceEventID != "evt-a" || active[0].SourceMessageSeq != 7 || active[0].WriteSource != "explicit" || !active[0].ObservedAt.Equal(observedA) || !active[0].UpdatedAt.Equal(observedA) || active[0].Score <= 0 || active[0].Snippet == "" {
+		t.Fatalf("filtered recall metadata not populated: %+v", active[0])
+	}
+
+	byTime, err := view.RecallMemoriesFiltered(ctx, sdk.MemoryRecallFilter{
+		Query: "deploy", Since: observedA.Add(-time.Hour), Until: observedA.Add(time.Hour), Limit: 10,
+	})
+	if err != nil || len(byTime) != 1 || byTime[0].Scope != "scope:a" {
+		t.Fatalf("time filtered recall: items=%+v err=%v", byTime, err)
+	}
+
+	if _, err := view.RecallMemoriesFiltered(ctx, sdk.MemoryRecallFilter{Query: "deploy", Status: "bogus"}); err == nil {
+		t.Fatal("invalid status should fail")
+	}
+	if _, err := view.RecallMemoriesFiltered(ctx, sdk.MemoryRecallFilter{Query: "deploy", Since: observedB, Until: observedA}); err == nil {
+		t.Fatal("inverted time range should fail")
 	}
 }

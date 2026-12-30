@@ -125,11 +125,21 @@ func (blockingOutput) CheckOutput(ctx context.Context, t *sdk.Turn, reply string
 
 func TestTurnEngineOutputPolicySilences(t *testing.T) {
 	sink := &testkit.FakeActionSink{}
+	attention := &sdk.TraceAttention{
+		PolicyVersion: 2,
+		Mode:          "active",
+		FinalDecision: sdk.DecisionReply,
+		FinalReason:   "random",
+	}
 	engine := kernel.NewTurnEngine(kernel.TurnOptions{
 		LLM:            &testkit.FakeLLM{Reply: "bad"},
 		Actions:        sink,
 		OutputPolicies: []sdk.OutputPolicy{blockingOutput{}},
-		Decider:        &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionReply}},
+		Hooks: []sdk.TurnHook{turnHookFuncs{before: func(ctx context.Context, turn *sdk.Turn) error {
+			turn.Trace.Attention = attention
+			return nil
+		}}},
+		Decider: &fakeDecider{decision: sdk.Decision{Kind: sdk.DecisionReply}},
 	})
 	res, err := engine.Run(context.Background(), messageEvent())
 	if err != nil {
@@ -140,6 +150,12 @@ func TestTurnEngineOutputPolicySilences(t *testing.T) {
 	}
 	if len(sink.Actions) != 0 || len(res.Actions) != 0 {
 		t.Fatalf("output policy should prevent actions: %+v", sink.Actions)
+	}
+	if res.Trace == nil || res.Trace.Decision.Kind != sdk.DecisionSilent || res.Trace.Decision.Reason != "output_policy" {
+		t.Fatalf("trace decision not synchronized: %+v", res.Trace)
+	}
+	if res.Trace.Attention == nil || res.Trace.Attention.FinalDecision != sdk.DecisionSilent || res.Trace.Attention.FinalReason != "output_policy" {
+		t.Fatalf("attention final decision not synchronized: %+v", res.Trace.Attention)
 	}
 }
 
@@ -432,6 +448,30 @@ func (f *fakeEmitter) EmitAfter(ctx context.Context, delay time.Duration, ev sdk
 	return f.err
 }
 
+type fakeKeyedEmitter struct {
+	fakeEmitter
+	mu         sync.Mutex
+	keyedKeys  []string
+	cancelKeys []string
+}
+
+func (f *fakeKeyedEmitter) EmitAfterKeyed(ctx context.Context, delay time.Duration, ev sdk.Event, cancelKey string) error {
+	f.fakeEmitter.mu.Lock()
+	f.fakeEmitter.events = append(f.fakeEmitter.events, ev)
+	f.fakeEmitter.delays = append(f.fakeEmitter.delays, delay)
+	f.fakeEmitter.mu.Unlock()
+	f.mu.Lock()
+	f.keyedKeys = append(f.keyedKeys, cancelKey)
+	f.mu.Unlock()
+	return f.err
+}
+
+func (f *fakeKeyedEmitter) CancelDeferred(cancelKey string) {
+	f.mu.Lock()
+	f.cancelKeys = append(f.cancelKeys, cancelKey)
+	f.mu.Unlock()
+}
+
 func TestTurnEngineDefersEventWithEmitter(t *testing.T) {
 	emitter := &fakeEmitter{}
 	engine := kernel.NewTurnEngine(kernel.TurnOptions{
@@ -458,14 +498,78 @@ func TestTurnEngineDefersEventWithEmitter(t *testing.T) {
 	}
 }
 
-func TestTurnEngineDeferMaxAttemptsObserves(t *testing.T) {
-	emitter := &fakeEmitter{}
+func TestTurnEngineDefersEventWithKeyedEmitter(t *testing.T) {
+	emitter := &fakeKeyedEmitter{}
 	engine := kernel.NewTurnEngine(kernel.TurnOptions{
 		LLM:     &testkit.FakeLLM{Reply: "不应该调用"},
 		Emitter: emitter,
 		Decider: &fakeDecider{decision: sdk.Decision{
+			Kind: sdk.DecisionDefer,
+			Defer: &sdk.Deferral{
+				After:       30 * time.Second,
+				MaxAttempts: 3,
+				CancelKey:   "attention:key",
+			},
+		}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionDefer {
+		t.Fatalf("unexpected decision: %+v", res.Decision)
+	}
+	if len(emitter.events) != 1 || emitter.delays[0] != 30*time.Second {
+		t.Fatalf("expected one keyed delayed emit, events=%+v delays=%+v", emitter.events, emitter.delays)
+	}
+	if len(emitter.keyedKeys) != 1 || emitter.keyedKeys[0] != "attention:key" {
+		t.Fatalf("unexpected keyed emit keys: %+v", emitter.keyedKeys)
+	}
+	next := emitter.events[0]
+	if next.ID != "e1:defer:1" || next.Meta["defer_attempt"] != "1" ||
+		next.Meta["original_event_id"] != "e1" || next.Meta["defer_cancel_key"] != "attention:key" {
+		t.Fatalf("unexpected deferred event metadata: %+v", next)
+	}
+}
+
+func TestTurnEngineCancelsDeferralsDeclaredByDecision(t *testing.T) {
+	emitter := &fakeKeyedEmitter{}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:     &testkit.FakeLLM{Reply: "不应该调用"},
+		Emitter: emitter,
+		Decider: &fakeDecider{decision: sdk.Decision{
+			Kind:            sdk.DecisionObserve,
+			Reason:          "hard_trigger",
+			CancelDeferrals: []string{"attention:old", "", "attention:older"},
+		}},
+	})
+	res, err := engine.Run(context.Background(), messageEvent())
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if res.Decision.Kind != sdk.DecisionObserve {
+		t.Fatalf("unexpected decision: %+v", res.Decision)
+	}
+	emitter.mu.Lock()
+	defer emitter.mu.Unlock()
+	if len(emitter.cancelKeys) != 2 || emitter.cancelKeys[0] != "attention:old" || emitter.cancelKeys[1] != "attention:older" {
+		t.Fatalf("unexpected canceled keys: %+v", emitter.cancelKeys)
+	}
+}
+
+func TestTurnEngineDeferMaxAttemptsObserves(t *testing.T) {
+	emitter := &fakeEmitter{}
+	attention := &sdk.TraceAttention{PolicyVersion: 2, Mode: "active", FinalDecision: sdk.DecisionDefer, FinalReason: "cooldown"}
+	engine := kernel.NewTurnEngine(kernel.TurnOptions{
+		LLM:     &testkit.FakeLLM{Reply: "不应该调用"},
+		Emitter: emitter,
+		Hooks: []sdk.TurnHook{turnHookFuncs{before: func(ctx context.Context, turn *sdk.Turn) error {
+			turn.Trace.Attention = attention
+			return nil
+		}}},
+		Decider: &fakeDecider{decision: sdk.Decision{
 			Kind:  sdk.DecisionDefer,
-			Defer: &sdk.Deferral{After: time.Second, MaxAttempts: 1},
+			Defer: &sdk.Deferral{After: time.Second, MaxAttempts: 1, CancelKey: "attention:key"},
 		}},
 	})
 	ev := messageEvent()
@@ -479,6 +583,12 @@ func TestTurnEngineDeferMaxAttemptsObserves(t *testing.T) {
 	}
 	if len(emitter.events) != 0 {
 		t.Fatalf("max attempts should stop re-emitting: %+v", emitter.events)
+	}
+	if res.Trace == nil || res.Trace.Decision.Kind != sdk.DecisionObserve || res.Trace.Decision.Reason != "defer_max_attempts" {
+		t.Fatalf("trace decision not synchronized: %+v", res.Trace)
+	}
+	if res.Trace.Attention == nil || res.Trace.Attention.FinalDecision != sdk.DecisionObserve || res.Trace.Attention.FinalReason != "defer_max_attempts" {
+		t.Fatalf("attention snapshot not synchronized: %+v", res.Trace.Attention)
 	}
 }
 

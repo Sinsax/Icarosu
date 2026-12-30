@@ -69,6 +69,7 @@ type ToolCall struct {
 	Conversation Conversation
 	Actor        Actor
 	TurnID       TurnID
+	EventID      EventID // 触发本回合的原始事件；后台/旧插件调用可保持零值
 }
 
 // ToolResult 是工具执行结果。

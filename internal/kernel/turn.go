@@ -141,6 +141,10 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 			ws = cloneWorkingSet(ws)
 			turn.Working = &ws
 			trace.WorkingSummaryTokens = estimateTokens(ws.Summary)
+			if ws.SummaryHealth != nil {
+				health := *ws.SummaryHealth
+				trace.Summary = &health
+			}
 			for _, msg := range ws.Recent {
 				trace.WorkingRecentTokens += estimateTokens(msg.Text)
 			}
@@ -225,12 +229,13 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 		e.log().Warn("decider failed", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "error", err)
 		decision = sdk.Decision{Kind: sdk.DecisionSilent, Reason: "decider_error"}
 		turn.Decision = decision
-		trace.Decision = decision
+		e.setTraceDecision(turn, decision)
 		trace.Errors = append(trace.Errors, sdk.TraceError{Stage: "decider", Code: string(sdk.ErrPluginPanic), Message: err.Error()})
 		return e.finish(ctx, turn, decision, err)
 	}
 	turn.Decision = decision
 	trace.Decision = decision
+	e.cancelDeferrals(decision.CancelDeferrals)
 	if decision.Kind == sdk.DecisionDefer {
 		return e.deferDecision(ctx, turn, decision)
 	}
@@ -249,7 +254,7 @@ func (e *TurnEngine) Run(ctx context.Context, ev sdk.Event) (sdk.TurnResult, err
 			e.log().Info("output policy blocked reply", "turn_id", turn.ID, "conversation_id", ev.Conversation.ID, "reason", blockedErr.Error())
 			silent := sdk.Decision{Kind: sdk.DecisionSilent, Reason: "output_policy"}
 			turn.Decision = silent
-			trace.Decision = silent
+			e.setTraceDecision(turn, silent)
 			trace.Errors = append(trace.Errors, sdk.TraceError{Stage: "output_policy", Code: string(sdk.ErrPermission), Message: blockedErr.Error()})
 			return e.finish(ctx, turn, silent, nil)
 		}
@@ -309,13 +314,13 @@ func (e *TurnEngine) deferDecision(ctx context.Context, turn *sdk.Turn, decision
 		e.log().Info("defer without schedule treated as observe", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID)
 		observe := sdk.Decision{Kind: sdk.DecisionObserve, Reason: "defer_without_schedule"}
 		turn.Decision = observe
-		turn.Trace.Decision = observe
+		e.setTraceDecision(turn, observe)
 		return e.finish(ctx, turn, observe, nil)
 	}
 	if d.MaxAttempts > 0 && attempts >= d.MaxAttempts {
 		observe := sdk.Decision{Kind: sdk.DecisionObserve, Reason: "defer_max_attempts"}
 		turn.Decision = observe
-		turn.Trace.Decision = observe
+		e.setTraceDecision(turn, observe)
 		return e.finish(ctx, turn, observe, nil)
 	}
 	if e.opts.Emitter == nil {
@@ -323,28 +328,71 @@ func (e *TurnEngine) deferDecision(ctx context.Context, turn *sdk.Turn, decision
 		e.log().Info("defer without emitter treated as observe", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID)
 		observe := sdk.Decision{Kind: sdk.DecisionObserve, Reason: "defer_unavailable"}
 		turn.Decision = observe
-		turn.Trace.Decision = observe
+		e.setTraceDecision(turn, observe)
 		return e.finish(ctx, turn, observe, nil)
 	}
 	next := turn.Event
-	next.Meta = make(map[string]string, len(turn.Event.Meta)+2)
+	next.Meta = make(map[string]string, len(turn.Event.Meta)+3)
 	for k, v := range turn.Event.Meta {
 		next.Meta[k] = v
 	}
 	next.Meta["defer_attempt"] = strconv.Itoa(attempts + 1)
 	next.Meta["original_event_id"] = string(turn.Event.ID)
+	if d.CancelKey != "" {
+		next.Meta["defer_cancel_key"] = d.CancelKey
+	}
 	baseID := string(turn.Event.ID)
 	if baseID == "" {
 		baseID = string(turn.ID)
 	}
 	next.ID = sdk.EventID(fmt.Sprintf("%s:defer:%d", baseID, attempts+1))
-	if err := e.opts.Emitter.EmitAfter(ctx, d.After, next); err != nil {
+	var err error
+	if d.CancelKey != "" {
+		if keyed, ok := e.opts.Emitter.(sdk.KeyedEmitter); ok {
+			err = keyed.EmitAfterKeyed(ctx, d.After, next, d.CancelKey)
+		} else {
+			err = e.opts.Emitter.EmitAfter(ctx, d.After, next)
+		}
+	} else {
+		err = e.opts.Emitter.EmitAfter(ctx, d.After, next)
+	}
+	if err != nil {
 		e.log().Warn("defer emit failed", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID, "error", err)
 		turn.Trace.Errors = append(turn.Trace.Errors, sdk.TraceError{Stage: "defer", Code: "emit_failed", Message: err.Error()})
 		return e.finish(ctx, turn, decision, err)
 	}
 	e.log().Info("turn deferred", "turn_id", turn.ID, "conversation_id", turn.Event.Conversation.ID, "after_ms", d.After.Milliseconds(), "attempt", attempts+1)
 	return e.finish(ctx, turn, decision, nil)
+}
+
+// cancelDeferrals 撤销 Decider 明确要求撤销的延迟事件。旧 Emitter 未实现
+// KeyedEmitter 时无法撤销，但不影响本回合继续执行。
+func (e *TurnEngine) cancelDeferrals(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	keyed, ok := e.opts.Emitter.(sdk.KeyedEmitter)
+	if !ok {
+		return
+	}
+	for _, key := range keys {
+		if key != "" {
+			keyed.CancelDeferred(key)
+		}
+	}
+}
+
+// setTraceDecision 将内核层的最终决策覆盖同步回 Trace 和注意力快照。
+// 例如延迟次数耗尽后，插件给出的 defer 会被内核降级为 observe。
+func (e *TurnEngine) setTraceDecision(turn *sdk.Turn, decision sdk.Decision) {
+	if turn == nil || turn.Trace == nil {
+		return
+	}
+	turn.Trace.Decision = decision
+	if turn.Trace.Attention != nil {
+		turn.Trace.Attention.FinalDecision = decision.Kind
+		turn.Trace.Attention.FinalReason = decision.Reason
+	}
 }
 
 // degradeOutput 在输出策略拦截后尝试降级：先用策略自身的 OutputSanitizer 改写，
@@ -538,6 +586,10 @@ func cloneWorkingSet(in sdk.WorkingSet) sdk.WorkingSet {
 	out.Recent = append([]sdk.MessageSummary(nil), in.Recent...)
 	out.HotTools = append([]sdk.ToolHotness(nil), in.HotTools...)
 	out.HotMemories = cloneMemoryItems(in.HotMemories)
+	if in.SummaryHealth != nil {
+		health := *in.SummaryHealth
+		out.SummaryHealth = &health
+	}
 	return out
 }
 
@@ -893,6 +945,7 @@ func (e *TurnEngine) runToolLoopWith(ctx context.Context, messages []sdk.Message
 				Name:         tc.Name,
 				Arguments:    []byte(tc.Arguments),
 				TurnID:       turn.ID,
+				EventID:      turn.Event.ID,
 				Conversation: turn.Event.Conversation,
 				Actor:        turn.Event.Actor,
 			})

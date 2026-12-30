@@ -58,8 +58,10 @@ func (v *adminView) RecentTraces(limit int) []sdk.Trace    { return v.kernel.Rec
 
 func (v *adminView) Metrics() map[string]int64 {
 	metrics := map[string]int64{}
-	for k, val := range v.kernel.Metrics() {
-		metrics[k] = val
+	if v.kernel != nil {
+		for k, val := range v.kernel.Metrics() {
+			metrics[k] = val
+		}
 	}
 	if v.llm != nil {
 		stats := v.llm.Stats()
@@ -71,6 +73,16 @@ func (v *adminView) Metrics() map[string]int64 {
 		report := v.vlm.Report(context.Background())
 		metrics["vlm_requests_total"] = report.Counters["requests_total"]
 		metrics["vlm_errors_total"] = report.Counters["errors_total"]
+	}
+	if v.kernel != nil {
+		addCognitionPluginMetrics(metrics, v.kernel.ModuleReports(context.Background()))
+	}
+	if v.store != nil {
+		if auditMetrics, err := v.store.CognitiveAuditMetrics(); err == nil {
+			for key, value := range auditMetrics {
+				metrics[key] = value
+			}
+		}
 	}
 	return metrics
 }
@@ -150,6 +162,9 @@ func (v *adminView) WorkingSet(ctx context.Context, convID sdk.ConversationID) (
 	if ctx != nil && ctx.Err() != nil {
 		return sdk.WorkingSet{}, ctx.Err()
 	}
+	if readOnly, ok := v.working.(sdk.WorkingSetReadOnlyView); ok {
+		return readOnly.WorkingSetReadOnly(ctx, convID)
+	}
 	return v.working.WorkingSet(ctx, convID)
 }
 
@@ -192,45 +207,72 @@ func (v *adminView) Learning(ctx context.Context, scope, status string, limit in
 	items := make([]sdk.LearningItem, 0, len(records))
 	for _, record := range records {
 		items = append(items, sdk.LearningItem{
-			ID:           record.ID,
-			Scope:        record.Scope,
-			Kind:         record.Kind,
-			Title:        record.Title,
-			Content:      record.Content,
-			Trigger:      record.Trigger,
-			ToolHints:    append([]string(nil), record.ToolHints...),
-			Tags:         append([]string(nil), record.Tags...),
-			Confidence:   record.Confidence,
-			Status:       record.Status,
-			UseCount:     record.UseCount,
-			SuccessCount: record.SuccessCount,
-			FailureCount: record.FailureCount,
-			LastUsedAt:   record.LastUsedAt,
-			CreatedAt:    record.CreatedAt,
+			ID:               record.ID,
+			Scope:            record.Scope,
+			Kind:             record.Kind,
+			Title:            record.Title,
+			Content:          record.Content,
+			Trigger:          record.Trigger,
+			ToolHints:        append([]string(nil), record.ToolHints...),
+			Tags:             append([]string(nil), record.Tags...),
+			Confidence:       record.Confidence,
+			Status:           record.Status,
+			UseCount:         record.UseCount,
+			SuccessCount:     record.SuccessCount,
+			FailureCount:     record.FailureCount,
+			LastUsedAt:       record.LastUsedAt,
+			CreatedAt:        record.CreatedAt,
+			Frozen:           record.Frozen,
+			SupersedesID:     record.SupersedesID,
+			SourceEventID:    record.SourceEventID,
+			SourceMessageSeq: record.SourceMessageSeq,
+			WriteSource:      record.WriteSource,
+			ObservedAt:       record.ObservedAt,
+			UpdatedAt:        record.UpdatedAt,
 		})
 	}
 	return items, nil
 }
 
 func (v *adminView) RecallMemories(ctx context.Context, scope, query, kind string, limit int) ([]sdk.MemoryItem, error) {
+	return v.RecallMemoriesFiltered(ctx, sdk.MemoryRecallFilter{
+		Scope: scope,
+		Query: query,
+		Kind:  kind,
+		Limit: limit,
+	})
+}
+
+// RecallMemoriesFiltered 供管理/调试查询使用：scope 为空时跨会话，status 为空时
+// 不限制生命周期状态；回合内 memory_recall 仍由插件强制 scope 与 active 默认值。
+func (v *adminView) RecallMemoriesFiltered(ctx context.Context, filter sdk.MemoryRecallFilter) ([]sdk.MemoryItem, error) {
 	if v.store == nil {
 		return nil, errCognitiveStoreUnavailable
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = 10
 	}
 	if limit > 100 {
 		limit = 100
 	}
-	records, err := v.store.FindMemoryItemsForReview(strings.TrimSpace(scope), strings.TrimSpace(query), strings.TrimSpace(kind), limit)
+	result, err := v.store.SearchMemoryItems(store.MemorySearchOptions{
+		Scope:  strings.TrimSpace(filter.Scope),
+		Query:  strings.TrimSpace(filter.Query),
+		Kind:   strings.TrimSpace(filter.Kind),
+		Status: strings.TrimSpace(filter.Status),
+		Since:  filter.Since,
+		Until:  filter.Until,
+		Limit:  limit,
+	})
 	if err != nil {
 		return nil, err
 	}
-	items := make([]sdk.MemoryItem, 0, len(records))
-	for _, record := range records {
+	items := make([]sdk.MemoryItem, 0, len(result.Items))
+	for _, record := range result.Items {
 		items = append(items, sdk.MemoryItem{
 			ID:                record.ID,
 			Scope:             record.Scope,
@@ -246,9 +288,70 @@ func (v *adminView) RecallMemories(ctx context.Context, scope, query, kind strin
 			EmotionalSalience: record.EmotionalSalience,
 			LastUsedAt:        record.LastUsedAt,
 			CreatedAt:         record.CreatedAt,
+			Status:            record.Status,
+			SourceEventID:     record.SourceEventID,
+			SourceMessageSeq:  record.SourceMessageSeq,
+			WriteSource:       record.WriteSource,
+			ObservedAt:        record.ObservedAt,
+			UpdatedAt:         record.UpdatedAt,
+			Score:             record.Score,
+			Snippet:           record.Snippet,
+			Frozen:            record.Frozen,
+			SupersedesID:      record.SupersedesID,
 		})
 	}
 	return items, nil
+}
+
+// CorrectMemory / ForgetMemory / RestoreMemory 委托 store 在单事务内完成业务变更与脱敏审计。
+func (v *adminView) CorrectMemory(ctx context.Context, req sdk.MemoryGovernanceRequest) (sdk.CognitiveMutationResult, error) {
+	if v.store == nil {
+		return sdk.CognitiveMutationResult{}, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sdk.CognitiveMutationResult{}, ctx.Err()
+	}
+	return v.store.CorrectMemory(req)
+}
+
+func (v *adminView) ForgetMemory(ctx context.Context, req sdk.MemoryTargetRequest) (sdk.CognitiveMutationResult, error) {
+	if v.store == nil {
+		return sdk.CognitiveMutationResult{}, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sdk.CognitiveMutationResult{}, ctx.Err()
+	}
+	return v.store.ForgetMemory(req)
+}
+
+func (v *adminView) RestoreMemory(ctx context.Context, req sdk.MemoryTargetRequest) (sdk.CognitiveMutationResult, error) {
+	if v.store == nil {
+		return sdk.CognitiveMutationResult{}, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sdk.CognitiveMutationResult{}, ctx.Err()
+	}
+	return v.store.RestoreMemory(req)
+}
+
+func (v *adminView) CorrectLearning(ctx context.Context, req sdk.LearningCorrectionRequest) (sdk.CognitiveMutationResult, error) {
+	if v.store == nil {
+		return sdk.CognitiveMutationResult{}, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sdk.CognitiveMutationResult{}, ctx.Err()
+	}
+	return v.store.CorrectLearning(req)
+}
+
+func (v *adminView) ListCognitiveAudits(ctx context.Context, filter sdk.CognitiveAuditFilter) ([]sdk.CognitiveAudit, error) {
+	if v.store == nil {
+		return nil, errCognitiveStoreUnavailable
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return v.store.ListCognitiveAudits(filter)
 }
 
 func (v *adminView) UpdateAdapterConfig(ctx context.Context, id string, patch map[string]any) (sdk.AdapterStatus, error) {
@@ -264,3 +367,8 @@ var _ sdk.LogSource = (*adminView)(nil)
 var _ sdk.AdapterController = (*adminView)(nil)
 var _ sdk.CognitiveView = (*adminView)(nil)
 var _ sdk.MemoryRecallView = (*adminView)(nil)
+var _ sdk.MemoryRecallFilterView = (*adminView)(nil)
+var _ sdk.MemoryGovernance = (*adminView)(nil)
+var _ sdk.LearningGovernance = (*adminView)(nil)
+var _ sdk.CognitiveAuditView = (*adminView)(nil)
+var _ sdk.DiagnosticView = (*adminView)(nil)

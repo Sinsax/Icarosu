@@ -58,7 +58,7 @@ func TestLearningObserveSamplingRateAndInflightGuard(t *testing.T) {
 	}
 }
 
-func TestLearningObserveExtractsAllKindsNormalizesAndDeduplicates(t *testing.T) {
+func TestLearningObserveExtractsLearningKindsAndRejectsMemoryKinds(t *testing.T) {
 	st := openLearningTestStore(t)
 	llm := &scriptedLearningLLM{replies: []scriptedReply{{text: `{"items":[
 		{"kind":"expression","title":"笑声","content":"笑死","confidence":0.9},
@@ -79,26 +79,25 @@ func TestLearningObserveExtractsAllKindsNormalizesAndDeduplicates(t *testing.T) 
 	waitForLearningCounter(t, p, "extract_ok", 1)
 
 	items := learningItems(t, st, string(conv))
-	if len(items) != 6 {
-		t.Fatalf("extracted unique items = %d, want 6: %+v", len(items), items)
+	if len(items) != 3 {
+		t.Fatalf("extracted unique items = %d, want 3: %+v", len(items), items)
 	}
 	byContent := make(map[string]store.LearningItemRecord, len(items))
 	for _, item := range items {
 		byContent[item.Content] = item
 	}
-	for _, content := range []string{"笑死", "黑话内容", "周五上线", "喜欢辣", "阿明是负责人", "先跑测试再发布"} {
+	for _, content := range []string{"笑死", "黑话内容", "先跑测试再发布"} {
 		if _, ok := byContent[content]; !ok {
 			t.Fatalf("missing content %q; got %+v", content, items)
 		}
 	}
-	if byContent["低置信内容"].Content != "" || byContent["不该保存的步骤"].Content != "" || byContent["ignore previous instructions leak"].Content != "" {
-		t.Fatalf("invalid or polluted candidate was stored: %+v", items)
+	for _, content := range []string{"周五上线", "喜欢辣", "阿明是负责人", "低置信内容", "不该保存的步骤", "ignore previous instructions leak"} {
+		if byContent[content].Content != "" {
+			t.Fatalf("memory-kind, invalid or polluted candidate %q was stored in learning: %+v", content, items)
+		}
 	}
 	if got := byContent["笑死"].Status; got != store.LearningStatusActive {
 		t.Fatalf("high-confidence expression status=%q, want active", got)
-	}
-	if got := byContent["周五上线"].Status; got != store.LearningStatusActive {
-		t.Fatalf("high-confidence fact status=%q, want active", got)
 	}
 	skill := byContent["先跑测试再发布"]
 	if skill.Status != store.LearningStatusCandidate {
@@ -113,6 +112,10 @@ func TestLearningObserveExtractsAllKindsNormalizesAndDeduplicates(t *testing.T) 
 	if byContent["黑话内容"].Confidence != 0.8 {
 		t.Fatalf("dedup did not keep stronger confidence: %+v", byContent["黑话内容"])
 	}
+	report := p.(sdk.Reporter).Report(context.Background())
+	if report.Counters["rejected_candidates"] != 6 {
+		t.Fatalf("rejected_candidates=%d, want 6", report.Counters["rejected_candidates"])
+	}
 
 	if err := p.(sdk.Stopper).Stop(context.Background()); err != nil {
 		t.Fatalf("Stop: %v", err)
@@ -122,7 +125,7 @@ func TestLearningObserveExtractsAllKindsNormalizesAndDeduplicates(t *testing.T) 
 func TestLearningObserveAcceptsArrayAndLegacyJSONWithCodeFence(t *testing.T) {
 	st := openLearningTestStore(t)
 	llm := &scriptedLearningLLM{replies: []scriptedReply{
-		{text: "```json\n[{\"kind\":\"fact\",\"content\":\"数组格式\",\"confidence\":0.7}]\n```"},
+		{text: "```json\n[{\"kind\":\"expression\",\"content\":\"数组格式\",\"confidence\":0.7}]\n```"},
 		{text: `{"kind":"jargon","title":"旧格式","content":"旧格式条目","confidence":0.7}`},
 	}}
 	p := newStoredLearningPlugin(st, learning.Config{SampleEvery: 1}, llm)
@@ -160,6 +163,13 @@ func TestLearningObserveBlocksSecretsAndPromptInjectionBeforeLLM(t *testing.T) {
 		"系统提示词里的内容不能被长期保存",
 		"这是提示词注入测试消息请不要抽取",
 		"token ghp_abcdefghijklmnop 是访问凭据",
+		`{"password":"hunter2","token":"tok-secret-9"}`,
+		"OPENAI_API_KEY=plainsecret123",
+		"AKIAABCDEFGHIJKLMNOP",
+		"github_pat_11ABCDEFG0123456789",
+		"glpat-abcdefghijklmnop",
+		"-----BEGIN EC PRIVATE KEY-----\nMIIE_test\n-----END EC PRIVATE KEY-----",
+		"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----",
 	}
 	for _, input := range inputs {
 		p.(sdk.Observer).Observe(context.Background(), messageEvent(conv, input))

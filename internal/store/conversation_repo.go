@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -145,6 +146,35 @@ func (s *Store) DeleteConversationMessagesUpTo(conversationID string, uptoSeq ui
 		return 0, fmt.Errorf("count deleted conversation messages: %w", err)
 	}
 	return affected, nil
+}
+
+// FindConversationMessageSeq 按会话、事件和角色查找原始消息序号。找不到时返回 0，
+// 用于显式记忆写入在不阻断保存的前提下补充可追溯证据。
+func (s *Store) FindConversationMessageSeq(conversationID, eventID, role string) (int, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	eventID = strings.TrimSpace(eventID)
+	role = strings.TrimSpace(role)
+	if role == "" {
+		role = "user"
+	}
+	if conversationID == "" || eventID == "" {
+		return 0, nil
+	}
+	var seq int64
+	err := s.db.QueryRow(`
+		SELECT seq FROM conversation_messages
+		WHERE conversation_id = ? AND event_id = ? AND role = ?
+	`, conversationID, eventID, role).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("find conversation message seq: %w", err)
+	}
+	if seq < 0 {
+		return 0, nil
+	}
+	return int(seq), nil
 }
 
 func scanConversationMessages(rows *sql.Rows) ([]ConversationMessageRecord, error) {

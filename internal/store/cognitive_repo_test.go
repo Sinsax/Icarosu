@@ -258,22 +258,22 @@ func TestLearningItemRepositoryLifecycle(t *testing.T) {
 		t.Fatalf("candidate duplicate: %v", err)
 	}
 	item, _ = st.GetLearningItem(id1)
-	if item.Status != "pinned" || item.Confidence != 1 {
+	if item.Status != "pinned" || item.Confidence != 0.9 {
 		t.Fatalf("pinned item was overwritten: %+v", item)
 	}
 
 	item.UseCount, item.SuccessCount, item.FailureCount, item.LastUsedAt = 3, 2, 1, at.Add(4*time.Minute)
 	item.Status = "archived"
-	item.Confidence = 2 // repository contract clamps to [0,1]
-	if err := st.UpdateLearningItem(item); err != nil {
-		t.Fatalf("update: %v", err)
+	item.Confidence = 2
+	if err := st.UpdateLearningItem(item); err == nil {
+		t.Fatal("ordinary UpdateLearningItem must not modify pinned item")
 	}
 	item, _ = st.GetLearningItem(id1)
-	if item.UseCount != 3 || item.SuccessCount != 2 || item.FailureCount != 1 || item.Status != "archived" || item.Confidence != 1 {
-		t.Fatalf("unexpected updated item: %+v", item)
+	if item.Status != "pinned" || item.Confidence != 0.9 || item.UseCount != 0 || item.SuccessCount != 0 || item.FailureCount != 0 {
+		t.Fatalf("pinned item mutated by rejected update: %+v", item)
 	}
-	if !item.LastUsedAt.Equal(at.Add(4 * time.Minute)) {
-		t.Fatalf("last used mismatch: %v", item.LastUsedAt)
+	if err := st.SetLearningStatus(id1, "archived"); err != nil {
+		t.Fatalf("explicit pinned->archived status change: %v", err)
 	}
 
 	otherID, err := st.SaveLearningItem(store.LearningItemRecord{
@@ -281,6 +281,20 @@ func TestLearningItemRepositoryLifecycle(t *testing.T) {
 	})
 	if err != nil || otherID == id1 {
 		t.Fatalf("save other kind: id=%q err=%v", otherID, err)
+	}
+	candidate, _ := st.GetLearningItem(otherID)
+	candidate.UseCount, candidate.SuccessCount, candidate.FailureCount, candidate.LastUsedAt = 3, 2, 1, at.Add(4*time.Minute)
+	candidate.Status = "active"
+	candidate.Confidence = 2 // repository contract clamps to [0,1]
+	if err := st.UpdateLearningItem(candidate); err != nil {
+		t.Fatalf("update candidate metadata: %v", err)
+	}
+	candidate, _ = st.GetLearningItem(otherID)
+	if candidate.UseCount != 3 || candidate.SuccessCount != 2 || candidate.FailureCount != 1 || candidate.Status != "candidate" || candidate.Confidence != 1 {
+		t.Fatalf("unexpected updated candidate item: %+v", candidate)
+	}
+	if !candidate.LastUsedAt.Equal(at.Add(4 * time.Minute)) {
+		t.Fatalf("last used mismatch: %v", candidate.LastUsedAt)
 	}
 	if _, err := st.SaveLearningItem(store.LearningItemRecord{
 		Scope: "qq:group:200", Kind: "skill", Content: "遇到报错先看日志", Status: "candidate",
@@ -418,7 +432,7 @@ func createLegacyV5DB(t *testing.T, dsn string, includeMemory, includeLearning b
 	}
 }
 
-func assertV7SchemaObjects(t *testing.T, dsn string) {
+func assertMigratedSchemaObjects(t *testing.T, dsn string) {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+dsn)
 	if err != nil {
@@ -427,7 +441,7 @@ func assertV7SchemaObjects(t *testing.T, dsn string) {
 	defer func() { _ = db.Close() }()
 	for _, want := range []string{
 		"conversation_messages", "conversation_states", "tool_usage", "emotion_states",
-		"memory_items", "learning_items",
+		"memory_items", "learning_items", "memory_items_fts",
 	} {
 		var count int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, want).Scan(&count); err != nil || count != 1 {
@@ -438,10 +452,17 @@ func assertV7SchemaObjects(t *testing.T, dsn string) {
 		"idx_conversation_messages_conv_seq", "idx_conversation_messages_event_role",
 		"idx_tool_usage_scope_last", "idx_memory_items_scope_content",
 		"idx_learning_items_scope_kind_content",
+		"idx_memory_items_recall", "idx_memory_items_observed",
 	} {
 		var count int
 		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, want).Scan(&count); err != nil || count != 1 {
-			t.Fatalf("v7 index %q count=%d err=%v", want, count, err)
+			t.Fatalf("index %q count=%d err=%v", want, count, err)
+		}
+	}
+	for _, want := range []string{"memory_items_fts_ai", "memory_items_fts_ad", "memory_items_fts_au"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name=?`, want).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("trigger %q count=%d err=%v", want, count, err)
 		}
 	}
 }
@@ -468,7 +489,7 @@ func TestMigrationV5ToV7PreservesDataAndEnforcesDeduplication(t *testing.T) {
 	if len(learned) != 2 {
 		t.Fatalf("duplicate legacy learning not cleaned: %+v", learned)
 	}
-	if report := st.Report(t.Context()); report.Details["schema_version"] != 7 {
+	if report := st.Report(t.Context()); report.Details["schema_version"] != 9 {
 		t.Fatalf("schema version = %+v", report.Details)
 	}
 
@@ -487,7 +508,7 @@ func TestMigrationV5ToV7PreservesDataAndEnforcesDeduplication(t *testing.T) {
 		t.Fatal("expected memory unique constraint violation")
 	}
 	_ = st.Close()
-	assertV7SchemaObjects(t, dsn)
+	assertMigratedSchemaObjects(t, dsn)
 }
 
 func TestMigrationV6ToV7CleansDuplicateLearning(t *testing.T) {
@@ -523,7 +544,7 @@ func TestMigrationV6ToV7CleansDuplicateLearning(t *testing.T) {
 	if len(learned) != 2 {
 		t.Fatalf("v6->v7 did not clean learning duplicates: %+v", learned)
 	}
-	if report := st.Report(t.Context()); report.Details["schema_version"] != 7 {
+	if report := st.Report(t.Context()); report.Details["schema_version"] != 9 {
 		t.Fatalf("schema version = %+v", report.Details)
 	}
 }
@@ -551,11 +572,11 @@ func TestMigrationHandlesPartialV5Database(t *testing.T) {
 		t.Fatalf("save tool usage after partial migration: %v", err)
 	}
 	report := st.Report(t.Context())
-	if report.Details["schema_version"] != 7 {
+	if report.Details["schema_version"] != 9 {
 		t.Fatalf("schema version = %+v", report.Details)
 	}
 	_ = st.Close()
-	assertV7SchemaObjects(t, dsn)
+	assertMigratedSchemaObjects(t, dsn)
 }
 
 func TestMigrationRejectsFutureSchemaVersion(t *testing.T) {

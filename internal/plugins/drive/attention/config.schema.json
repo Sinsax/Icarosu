@@ -1,9 +1,66 @@
 {
   "type": "object",
   "properties": {
-    "keywords": {"type": "array", "items": {"type": "string"}, "default": ["伊卡洛斯", "icarosu"]},
-    "random_probability": {"type": "number", "default": 0.02},
-    "random_cooldown_seconds": {"type": "integer", "default": 60, "description": "群聊随机插话冷却时间（秒）；冷却期内命中随机概率时延迟重试"}
+    "keywords": {
+      "type": "array",
+      "items": {"type": "string"},
+      "default": ["伊卡洛斯", "icarosu"],
+      "description": "群聊硬触发关键词；私聊、本地、@ 与 agent.result 也属于硬触发"
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["off", "shadow", "active"],
+      "default": "off",
+      "description": "off 保持旧行为；shadow 只记录 v2 假设决策；active 执行 v2 软判定预算"
+    },
+    "random_probability": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0.02,
+      "description": "群聊未点名消息的回复准入概率；0 表示不采样且不主动回复"
+    },
+    "random_cooldown_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 60,
+      "description": "群聊最近一次回复后的冷却秒数；软命中在冷却内延迟重试，硬触发不受影响"
+    },
+    "max_consecutive_proactive_replies": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 2,
+      "description": "连续主动回复上限；硬触发会打断连续计数，0 表示关闭该限制"
+    },
+    "proactive_streak_reset_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 600,
+      "description": "连续主动回复计数自动重置窗口；0 时回退到 proactive_window_seconds，再回退到 600 秒"
+    },
+    "proactive_window_seconds": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 300,
+      "description": "滑动窗口时长（秒）；仅统计主动回复，硬触发不占预算"
+    },
+    "proactive_window_budget": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 5,
+      "description": "滑动窗口内最多主动回复数；0 表示关闭窗口预算"
+    },
+    "max_defer_attempts": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 3,
+      "description": "active 模式下软延迟重投上限，防止冷却/预算导致无限延迟；不得超过该次数"
+    },
+    "random_seed": {
+      "type": "integer",
+      "default": 0,
+      "description": "非零时为可复现随机序列种子；0 使用非确定性种子，注入随机源时忽略"
+    }
   },
   "additionalProperties": true
 }

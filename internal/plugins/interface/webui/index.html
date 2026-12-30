@@ -129,7 +129,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem}
   </section>
 
   <section>
-    <h2>认知调试 <span class="sub">只读查看情绪、工作区与学习条目</span></h2>
+    <h2>认知调试 <span class="sub">只读查看情绪、工作区、学习条目、认知审计与脱敏诊断快照</span></h2>
     <div class="row">
       <input id="cognitiveConversation" class="grow" placeholder="conversation_id，例如 qq:group:12345" style="min-width:220px">
       <button id="emotionLoad">查询情绪</button>
@@ -143,14 +143,39 @@ details summary{cursor:pointer;color:var(--muted);font-size:.85rem}
         <option value="active">active</option>
         <option value="pinned">pinned</option>
         <option value="archived">archived</option>
+        <option value="superseded">superseded</option>
+        <option value="deleted">deleted</option>
       </select>
       <input id="learningLimit" type="number" min="1" max="200" value="50" style="width:90px" title="条数">
       <button id="learningLoad" class="secondary">查询学习条目</button>
+    </div>
+    <div class="row" style="margin-top:.55rem">
+      <select id="auditDomain" title="domain">
+        <option value="">全部域</option>
+        <option value="memory">memory</option>
+        <option value="learning">learning</option>
+      </select>
+      <input id="auditScope" placeholder="scope（可留空）" style="width:200px">
+      <input id="auditTargetID" placeholder="target_id（可留空）" style="width:200px">
+      <select id="auditCrossScope" title="cross_scope">
+        <option value="">cross_scope：全部</option>
+        <option value="true">仅跨 scope</option>
+        <option value="false">仅同 scope</option>
+      </select>
+      <input id="auditLimit" type="number" min="1" max="200" value="50" style="width:90px" title="条数">
+      <button id="auditLoad" class="secondary">查询认知审计</button>
+    </div>
+    <div class="row" style="margin-top:.55rem">
+      <span class="muted">脱敏诊断快照默认不含聊天正文、完整 ID 与密钥</span>
+      <input id="diagnosticAuditLimit" type="number" min="1" max="100" value="20" style="width:100px" title="审计条数上限">
+      <button id="diagnosticLoad" class="secondary">导出脱敏诊断快照</button>
     </div>
     <div class="debug-grid">
       <div><h3 class="muted">情绪 PAD</h3><pre id="emotionResult">尚未查询</pre></div>
       <div><h3 class="muted">WorkingSet</h3><pre id="workingResult">尚未查询</pre></div>
       <div><h3 class="muted">Learning</h3><pre id="learningResult">尚未查询</pre></div>
+      <div><h3 class="muted">Cognitive Audits</h3><pre id="auditResult">尚未查询</pre></div>
+      <div><h3 class="muted">Diagnostic Snapshot</h3><pre id="diagnosticResult">尚未导出</pre></div>
     </div>
   </section>
 
@@ -193,6 +218,8 @@ $('logReload').onclick = () => loadLogs();
 $('emotionLoad').onclick = () => loadEmotion();
 $('workingLoad').onclick = () => loadWorkingSet();
 $('learningLoad').onclick = () => loadLearning();
+$('auditLoad').onclick = () => loadCognitiveAudits();
+$('diagnosticLoad').onclick = () => loadDiagnosticSnapshot();
 
 function toast(msg, kind) {
   const el = document.createElement('div');
@@ -413,6 +440,35 @@ async function loadLearning() {
     $('learningResult').textContent = '加载失败：' + e.message;
   }
 }
+async function loadCognitiveAudits() {
+  const q = new URLSearchParams();
+  if ($('auditDomain').value) q.set('domain', $('auditDomain').value);
+  const scope = $('auditScope').value.trim();
+  if (scope) q.set('scope', scope);
+  const targetID = $('auditTargetID').value.trim();
+  if (targetID) q.set('target_id', targetID);
+  if ($('auditCrossScope').value) q.set('cross_scope', $('auditCrossScope').value);
+  const limit = $('auditLimit').value.trim();
+  if (limit) q.set('limit', limit);
+  try {
+    showJSONResult('auditResult', await api('/api/cognition/audits?' + q.toString()));
+  } catch (e) {
+    $('auditResult').textContent = '加载失败：' + e.message;
+  }
+}
+async function loadDiagnosticSnapshot() {
+  const q = new URLSearchParams();
+  const conversationID = $('cognitiveConversation').value.trim();
+  if (conversationID) q.set('conversation_id', conversationID);
+  const auditLimit = $('diagnosticAuditLimit').value.trim();
+  if (auditLimit) q.set('audit_limit', auditLimit);
+  const query = q.toString();
+  try {
+    showJSONResult('diagnosticResult', await api('/api/cognition/diagnostics' + (query ? '?' + query : '')));
+  } catch (e) {
+    $('diagnosticResult').textContent = '导出失败：' + e.message;
+  }
+}
 function traceValue(value) {
   if (value === null || value === undefined || value === '') return '-';
   if (typeof value === 'object') return JSON.stringify(value, null, 2);
@@ -454,16 +510,68 @@ function renderTraces(traces) {
   list.forEach((trace, index) => {
     const card = document.createElement('details');
     card.className = 'trace-card';
-    const summary = document.createElement('summary');
-    summary.textContent = `${trace.TurnID || ('trace-' + (index + 1))}${trace.ConversationID ? ' · ' + trace.ConversationID : ''}`;
-    card.appendChild(summary);
+    const summaryNode = document.createElement('summary');
+    summaryNode.textContent = `${trace.TurnID || ('trace-' + (index + 1))}${trace.ConversationID ? ' · ' + trace.ConversationID : ''}`;
+    card.appendChild(summaryNode);
     const grid = document.createElement('div');
     grid.className = 'trace-grid';
     appendTraceItem(grid, 'Tier', trace.Tier);
     appendTraceItem(grid, 'WorkingSummaryTokens', trace.WorkingSummaryTokens);
     appendTraceItem(grid, 'WorkingRecentTokens', trace.WorkingRecentTokens);
+    const summaryHealth = trace.Summary || null;
+    appendTraceItem(grid, 'Summary.SchemaVersion', summaryHealth ? summaryHealth.SchemaVersion : null);
+    appendTraceItem(grid, 'Summary.SummaryUpTo', summaryHealth ? summaryHealth.SummaryUpTo : null);
+    appendTraceItem(grid, 'Summary.LastCompressedAt', summaryHealth ? summaryHealth.LastCompressedAt : null);
+    appendTraceItem(grid, 'Summary.LastFailureCode', summaryHealth ? summaryHealth.LastFailureCode : null);
+    appendTraceItem(grid, 'Summary.LastFailureReason', summaryHealth ? summaryHealth.LastFailureReason : null);
+    appendTraceItem(grid, 'Summary.ConsecutiveFailures', summaryHealth ? summaryHealth.ConsecutiveFailures : null);
+    appendTraceItem(grid, 'Summary.LastCompressionRatio', summaryHealth ? summaryHealth.LastCompressionRatio : null);
+    appendTraceItem(grid, 'Summary.LastDurationMS', summaryHealth ? summaryHealth.LastDurationMS : null);
+    appendTraceItem(grid, 'Summary.PendingMessages', summaryHealth ? summaryHealth.PendingMessages : null);
+    appendTraceItem(grid, 'Summary.PendingTokens', summaryHealth ? summaryHealth.PendingTokens : null);
+    appendTraceItem(grid, 'Summary.Inflight', summaryHealth ? summaryHealth.Inflight : null);
+    appendTraceItem(grid, 'Summary.RetryPending', summaryHealth ? summaryHealth.RetryPending : null);
+    appendTraceItem(grid, 'Summary.NextRetryAt', summaryHealth ? summaryHealth.NextRetryAt : null);
     appendEmotionTrace(grid, 'EmotionBefore', trace.EmotionBefore);
     appendEmotionTrace(grid, 'EmotionAfter', trace.EmotionAfter);
+    const attention = trace.Attention || null;
+    appendTraceItem(grid, 'Attention.PolicyVersion', attention ? attention.PolicyVersion : null);
+    appendTraceItem(grid, 'Attention.Mode', attention ? attention.Mode : null);
+    appendTraceItem(grid, 'Attention.Signal', attention ? attention.Signal : null);
+    appendTraceItem(grid, 'Attention.Probability', attention ? attention.Probability : null);
+    appendTraceItem(grid, 'Attention.RandomValue', attention ? attention.RandomValue : null);
+    appendTraceItem(grid, 'Attention.RandomSampled', attention ? attention.RandomSampled : null);
+    appendTraceItem(grid, 'Attention.CooldownRemainingMS', attention ? attention.CooldownRemainingMS : null);
+    appendTraceItem(grid, 'Attention.ConsecutiveReplies', attention ? attention.ConsecutiveReplies : null);
+    appendTraceItem(grid, 'Attention.ConsecutiveLimit', attention ? attention.ConsecutiveLimit : null);
+    appendTraceItem(grid, 'Attention.WindowReplies', attention ? attention.WindowReplies : null);
+    appendTraceItem(grid, 'Attention.WindowLimit', attention ? attention.WindowLimit : null);
+    appendTraceItem(grid, 'Attention.WindowSeconds', attention ? attention.WindowSeconds : null);
+    appendTraceItem(grid, 'Attention.BudgetResult', attention ? attention.BudgetResult : null);
+    appendTraceItem(grid, 'Attention.WouldDecision', attention ? attention.WouldDecision : null);
+    appendTraceItem(grid, 'Attention.WouldReason', attention ? attention.WouldReason : null);
+    appendTraceItem(grid, 'Attention.WouldAfterMS', attention ? attention.WouldAfterMS : null);
+    appendTraceItem(grid, 'Attention.WouldMaxAttempts', attention ? attention.WouldMaxAttempts : null);
+    appendTraceItem(grid, 'Attention.DeferAttempt', attention ? attention.DeferAttempt : null);
+    appendTraceItem(grid, 'Attention.AfterMS', attention ? attention.AfterMS : null);
+    appendTraceItem(grid, 'Attention.MaxAttempts', attention ? attention.MaxAttempts : null);
+    appendTraceItem(grid, 'Attention.PolicyApplied', attention ? attention.PolicyApplied : null);
+    appendTraceItem(grid, 'Attention.FinalDecision', attention ? attention.FinalDecision : null);
+    appendTraceItem(grid, 'Attention.FinalReason', attention ? attention.FinalReason : null);
+    const memoryRecall = trace.MemoryRecall || null;
+    appendTraceItem(grid, 'MemoryRecall.QueryHash', memoryRecall ? memoryRecall.QueryHash : null);
+    appendTraceItem(grid, 'MemoryRecall.QueryRunes', memoryRecall ? memoryRecall.QueryRunes : null);
+    appendTraceItem(grid, 'MemoryRecall.Kind', memoryRecall ? memoryRecall.Kind : null);
+    appendTraceItem(grid, 'MemoryRecall.Status', memoryRecall ? memoryRecall.Status : null);
+    appendTraceItem(grid, 'MemoryRecall.Since', memoryRecall ? memoryRecall.Since : null);
+    appendTraceItem(grid, 'MemoryRecall.Until', memoryRecall ? memoryRecall.Until : null);
+    appendTraceItem(grid, 'MemoryRecall.Limit', memoryRecall ? memoryRecall.Limit : null);
+    appendTraceItem(grid, 'MemoryRecall.Degraded', memoryRecall ? memoryRecall.Degraded : null);
+    appendTraceItem(grid, 'MemoryRecall.DegradedReason', memoryRecall ? memoryRecall.DegradedReason : null);
+    appendTraceItem(grid, 'MemoryRecall.ZeroResult', memoryRecall ? memoryRecall.ZeroResult : null);
+    appendTraceItem(grid, 'MemoryRecall.Error', memoryRecall ? memoryRecall.Error : null);
+    appendTraceItem(grid, 'MemoryRecall.CandidateTruncated', memoryRecall ? memoryRecall.CandidateTruncated : null);
+    appendTraceItem(grid, 'MemoryRecall.Candidates', memoryRecall ? memoryRecall.Candidates : null);
     const selection = trace.ToolSelection || null;
     appendTraceItem(grid, 'ToolSelection.Selector', selection ? selection.Selector : null);
     appendTraceItem(grid, 'ToolSelection.Kept', selection ? selection.Kept : null);

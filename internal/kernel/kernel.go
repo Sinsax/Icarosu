@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -37,36 +38,48 @@ type PluginInfo struct {
 
 // Kernel 是插件注册、生命周期与回合引擎的微内核。
 type Kernel struct {
-	opts       Options
-	reg        *registry
-	tools      *toolRegistry
-	actions    *actionRouter
-	engine     *TurnEngine
-	observers  []sdk.Observer
-	scheduler  *Scheduler
-	adapters   []sdk.Adapter
-	engineMu   sync.RWMutex
-	turnMu     sync.RWMutex
-	schedMu    sync.RWMutex
-	controlMu  sync.Mutex
-	healthMu   sync.Mutex
-	dedupMu    sync.Mutex
-	seen       map[sdk.EventID]time.Time
-	dedupTTL   time.Duration
-	dedupMax   int
-	startedIDs []string
-	started    bool
-	startedAt  time.Time
-	traceMu    sync.Mutex
-	traces     []sdk.Trace
-	traceLimit int
-	health     map[string]sdk.Health
-	metrics    *Metrics
-	runner     *backgroundRunner
-	agent      *agentRunner
-	timers     []*time.Timer
-	timersMu   sync.Mutex
+	opts        Options
+	reg         *registry
+	tools       *toolRegistry
+	actions     *actionRouter
+	engine      *TurnEngine
+	observers   []sdk.Observer
+	scheduler   *Scheduler
+	adapters    []sdk.Adapter
+	engineMu    sync.RWMutex
+	turnMu      sync.RWMutex
+	schedMu     sync.RWMutex
+	controlMu   sync.Mutex
+	healthMu    sync.Mutex
+	dedupMu     sync.Mutex
+	seen        map[sdk.EventID]time.Time
+	dedupTTL    time.Duration
+	dedupMax    int
+	startedIDs  []string
+	started     bool
+	startedAt   time.Time
+	traceMu     sync.Mutex
+	traces      []sdk.Trace
+	traceLimit  int
+	health      map[string]sdk.Health
+	metrics     *Metrics
+	runner      *backgroundRunner
+	agent       *agentRunner
+	timers      map[*lifecycleTimer]struct{}
+	keyedTimers map[string]*lifecycleTimer
+	timersMu    sync.Mutex
+	timersOpen  bool
+	timerGen    uint64
+	timerWG     sync.WaitGroup
 }
+
+type lifecycleTimer struct {
+	timer      *time.Timer
+	cancel     context.CancelFunc
+	generation uint64
+}
+
+var errTimersNotRunning = errors.New("kernel timers are not running")
 
 // New 创建内核；零值 Options 会被补上默认 logger/clock/timeout。
 func New(opts Options) *Kernel {
@@ -115,6 +128,7 @@ func New(opts Options) *Kernel {
 	}
 	k.runner = newBackgroundRunner(k)
 	k.agent = newAgentRunner(k)
+	k.keyedTimers = make(map[string]*lifecycleTimer)
 	return k
 }
 
@@ -142,30 +156,175 @@ func (k *Kernel) Emit(ctx context.Context, ev sdk.Event) error {
 	return scheduler.Submit(ctx, ev)
 }
 
-// EmitAfter 延迟投递事件；Stop 时取消未触发的定时器。
+// EmitAfter 延迟投递事件；只有当前启动生命周期仍有效时才允许投递。
 func (k *Kernel) EmitAfter(ctx context.Context, delay time.Duration, ev sdk.Event) error {
 	if delay <= 0 {
+		k.timersMu.Lock()
+		defer k.timersMu.Unlock()
+		if !k.timersOpen {
+			return errTimersNotRunning
+		}
 		return k.Emit(ctx, ev)
 	}
-	timer := time.AfterFunc(delay, func() {
-		if err := k.Emit(context.Background(), ev); err != nil {
-			k.moduleLogger("kernel").Debug("delayed event dropped", "kind", ev.Kind, "error", err)
-		}
-	})
+
+	waitCtx, cancel := context.WithCancel(context.Background())
 	k.timersMu.Lock()
-	k.timers = append(k.timers, timer)
+	if !k.timersOpen {
+		k.timersMu.Unlock()
+		cancel()
+		return errTimersNotRunning
+	}
+	generation := k.timerGen
+	timer := time.NewTimer(delay)
+	entry := &lifecycleTimer{timer: timer, cancel: cancel, generation: generation}
+	if k.timers == nil {
+		k.timers = make(map[*lifecycleTimer]struct{})
+	}
+	k.timers[entry] = struct{}{}
+	k.timerWG.Add(1)
 	k.timersMu.Unlock()
+
+	go func() {
+		defer k.timerWG.Done()
+		defer k.removeLifecycleTimer(entry)
+		defer cancel()
+		select {
+		case <-timer.C:
+			k.deliverTimerEvent(generation, ev)
+		case <-waitCtx.Done():
+			timer.Stop()
+		}
+	}()
 	return nil
+}
+
+// EmitAfterKeyed 延迟投递事件，并以 cancelKey 替换同键旧定时器。
+func (k *Kernel) EmitAfterKeyed(ctx context.Context, delay time.Duration, ev sdk.Event, cancelKey string) error {
+	if cancelKey == "" {
+		return k.EmitAfter(ctx, delay, ev)
+	}
+	if delay <= 0 {
+		k.timersMu.Lock()
+		if !k.timersOpen {
+			k.timersMu.Unlock()
+			return errTimersNotRunning
+		}
+		old := k.keyedTimers[cancelKey]
+		delete(k.keyedTimers, cancelKey)
+		err := k.Emit(ctx, ev)
+		k.timersMu.Unlock()
+		if old != nil {
+			old.timer.Stop()
+			old.cancel()
+		}
+		return err
+	}
+
+	waitCtx, cancel := context.WithCancel(context.Background())
+	k.timersMu.Lock()
+	if !k.timersOpen {
+		k.timersMu.Unlock()
+		cancel()
+		return errTimersNotRunning
+	}
+	generation := k.timerGen
+	timer := time.NewTimer(delay)
+	entry := &lifecycleTimer{timer: timer, cancel: cancel, generation: generation}
+	old := k.keyedTimers[cancelKey]
+	k.keyedTimers[cancelKey] = entry
+	k.timerWG.Add(1)
+	k.timersMu.Unlock()
+	if old != nil {
+		old.timer.Stop()
+		old.cancel()
+	}
+
+	go func() {
+		defer k.timerWG.Done()
+		defer cancel()
+		select {
+		case <-timer.C:
+			k.deliverKeyedTimer(cancelKey, entry, ev)
+		case <-waitCtx.Done():
+			timer.Stop()
+		}
+	}()
+	return nil
+}
+
+func (k *Kernel) removeLifecycleTimer(entry *lifecycleTimer) {
+	k.timersMu.Lock()
+	delete(k.timers, entry)
+	k.timersMu.Unlock()
+}
+
+func (k *Kernel) deliverTimerEvent(generation uint64, ev sdk.Event) {
+	k.timersMu.Lock()
+	defer k.timersMu.Unlock()
+	if !k.timersOpen || k.timerGen != generation {
+		return
+	}
+	if err := k.Emit(context.Background(), ev); err != nil {
+		k.moduleLogger("kernel").Debug("delayed event dropped", "kind", ev.Kind, "error", err)
+	}
+}
+
+func (k *Kernel) deliverKeyedTimer(cancelKey string, entry *lifecycleTimer, ev sdk.Event) {
+	k.timersMu.Lock()
+	defer k.timersMu.Unlock()
+	if !k.timersOpen || k.timerGen != entry.generation || k.keyedTimers[cancelKey] != entry {
+		return
+	}
+	delete(k.keyedTimers, cancelKey)
+	if err := k.Emit(context.Background(), ev); err != nil {
+		k.moduleLogger("kernel").Debug("delayed event dropped", "kind", ev.Kind, "error", err)
+	}
+}
+
+// CancelDeferred 撤销指定键尚未触发的延迟事件；其余定时器不受影响。
+func (k *Kernel) CancelDeferred(cancelKey string) {
+	if cancelKey == "" {
+		return
+	}
+	k.timersMu.Lock()
+	entry := k.keyedTimers[cancelKey]
+	delete(k.keyedTimers, cancelKey)
+	k.timersMu.Unlock()
+	if entry != nil {
+		entry.timer.Stop()
+		entry.cancel()
+	}
+}
+
+func (k *Kernel) openTimers() {
+	k.timersMu.Lock()
+	k.timerGen++
+	k.timers = make(map[*lifecycleTimer]struct{})
+	k.timersOpen = true
+	k.timersMu.Unlock()
 }
 
 func (k *Kernel) stopTimers() {
 	k.timersMu.Lock()
-	timers := k.timers
-	k.timers = nil
-	k.timersMu.Unlock()
-	for _, t := range timers {
-		t.Stop()
+	k.timersOpen = false
+	k.timerGen++
+	timers := make([]*lifecycleTimer, 0, len(k.timers))
+	for entry := range k.timers {
+		timers = append(timers, entry)
 	}
+	k.timers = make(map[*lifecycleTimer]struct{})
+	keyed := k.keyedTimers
+	k.keyedTimers = make(map[string]*lifecycleTimer)
+	k.timersMu.Unlock()
+	for _, entry := range timers {
+		entry.timer.Stop()
+		entry.cancel()
+	}
+	for _, entry := range keyed {
+		entry.timer.Stop()
+		entry.cancel()
+	}
+	k.timerWG.Wait()
 }
 
 var _ sdk.Emitter = (*Kernel)(nil)
@@ -488,8 +647,10 @@ func (k *Kernel) Start(ctx context.Context) error {
 		return nil
 	}
 	k.runner.reopen()
+	k.openTimers()
 	started := make([]string, 0, len(k.reg.order))
 	rollback := func() {
+		k.stopTimers()
 		for i := len(started) - 1; i >= 0; i-- {
 			id := started[i]
 			_ = k.callStop(context.Background(), k.reg.records[id].plugin)

@@ -14,21 +14,21 @@ func TestLearningItemRepositoryValidationAndStatusErrors(t *testing.T) {
 	st := openCognitiveTestStore(t)
 
 	for _, item := range []store.LearningItemRecord{
-		{Kind: "fact", Content: "缺少 scope"},
+		{Kind: "expression", Content: "缺少 scope"},
 		{Scope: "qq:group:1", Content: "缺少 kind"},
-		{Scope: "qq:group:1", Kind: "fact"},
+		{Scope: "qq:group:1", Kind: "expression"},
 	} {
 		if _, err := st.SaveLearningItem(item); err == nil {
 			t.Fatalf("expected validation error for %+v", item)
 		}
 	}
 	if _, err := st.SaveLearningItem(store.LearningItemRecord{
-		Scope: "qq:group:1", Kind: "fact", Content: "非法状态", Status: "bogus",
+		Scope: "qq:group:1", Kind: "expression", Content: "非法状态", Status: "bogus",
 	}); err == nil {
 		t.Fatal("expected invalid save status to fail")
 	}
 	id, err := st.SaveLearningItem(store.LearningItemRecord{
-		Scope: "qq:group:1", Kind: "fact", Content: "状态规范化", Status: " ACTIVE ",
+		Scope: "qq:group:1", Kind: "expression", Content: "状态规范化", Status: " ACTIVE ",
 	})
 	if err != nil {
 		t.Fatalf("save normalized status: %v", err)
@@ -140,7 +140,7 @@ func TestLearningFeedbackStateMachine(t *testing.T) {
 			t.Fatalf("pinned feedback %d: %v", i, err)
 		}
 	}
-	if pinned.Status != store.LearningStatusPinned || pinned.UseCount != 5 || pinned.FailureCount != 5 || pinned.Confidence != 0 {
+	if pinned.Status != store.LearningStatusPinned || pinned.UseCount != 0 || pinned.FailureCount != 0 || pinned.Confidence != 0.5 {
 		t.Fatalf("pinned item was not protected: %+v", pinned)
 	}
 
@@ -179,7 +179,7 @@ func TestLearningItemConcurrentIDsAndDedup(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			id, err := st.SaveLearningItem(store.LearningItemRecord{
-				Scope: "qq:group:concurrent", Kind: "fact",
+				Scope: "qq:group:concurrent", Kind: "expression",
 				Content: "独立内容-" + string(rune('A'+i)),
 			})
 			if err != nil {
@@ -290,8 +290,8 @@ func TestLearningReviewQueryScopeStatusAndLimit(t *testing.T) {
 	at := time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)
 	records := []store.LearningItemRecord{
 		{Scope: "qq:group:1", Kind: "skill", Content: "部署技能", Confidence: 0.6, Status: store.LearningStatusCandidate, CreatedAt: at},
-		{Scope: "qq:group:2", Kind: "fact", Content: "跨会话事实", Confidence: 0.8, Status: store.LearningStatusActive, CreatedAt: at.Add(time.Minute)},
-		{Scope: "qq:group:1", Kind: "fact", Content: "本会话事实", Confidence: 0.7, Status: store.LearningStatusActive, CreatedAt: at.Add(2 * time.Minute)},
+		{Scope: "qq:group:2", Kind: "jargon", Content: "跨会话黑话", Confidence: 0.8, Status: store.LearningStatusActive, CreatedAt: at.Add(time.Minute)},
+		{Scope: "qq:group:1", Kind: "jargon", Content: "本会话黑话", Confidence: 0.7, Status: store.LearningStatusActive, CreatedAt: at.Add(2 * time.Minute)},
 	}
 	for _, item := range records {
 		if _, err := st.SaveLearningItem(item); err != nil {
@@ -338,5 +338,70 @@ func TestLearningReviewQueryScopeStatusAndLimit(t *testing.T) {
 	}
 	if _, err := st.ListLearningItemsForReview("", "bogus", 10); err == nil {
 		t.Fatal("review query must reject invalid status")
+	}
+}
+
+func TestLearningItemWriteBoundaryRejectsNonLearningAndLegacyKinds(t *testing.T) {
+	st := openCognitiveTestStore(t)
+	invalidKinds := []string{
+		"", " ", "fact", "preference", "episode", "profile",
+		"style", "style_expression", "phrase", "meme",
+		"slang", "term", "abbreviation", "procedure", "workflow",
+		"knowledge", "pref", "prefer", "relationship", "relation", "person", "event", "summary",
+		"unknown_kind",
+	}
+	for _, kind := range invalidKinds {
+		if _, err := st.SaveLearningItem(store.LearningItemRecord{
+			Scope: "qq:group:boundary", Kind: kind, Content: "非法学习类型保存",
+		}); err == nil {
+			t.Fatalf("SaveLearningItem accepted invalid kind %q", kind)
+		}
+	}
+
+	canonical := make(map[string]string, 3)
+	for _, kind := range []string{store.LearningKindExpression, store.LearningKindJargon, store.LearningKindSkill} {
+		id, err := st.SaveLearningItem(store.LearningItemRecord{
+			Scope: "qq:group:boundary", Kind: kind, Content: "规范学习类型-" + kind,
+		})
+		if err != nil {
+			t.Fatalf("SaveLearningItem canonical kind %q: %v", kind, err)
+		}
+		canonical[kind] = id
+		item, err := st.GetLearningItem(id)
+		if err != nil {
+			t.Fatalf("GetLearningItem canonical kind %q: %v", kind, err)
+		}
+		if item.Kind != kind {
+			t.Fatalf("stored kind = %q, want %q", item.Kind, kind)
+		}
+	}
+
+	original, err := st.GetLearningItem(canonical[store.LearningKindExpression])
+	if err != nil {
+		t.Fatalf("load canonical expression: %v", err)
+	}
+	for _, kind := range invalidKinds {
+		updated := original
+		updated.Kind = kind
+		updated.Content = "非法更新不应落库"
+		if err := st.UpdateLearningItem(updated); err == nil {
+			t.Fatalf("UpdateLearningItem accepted invalid kind %q", kind)
+		}
+	}
+	after, err := st.GetLearningItem(original.ID)
+	if err != nil {
+		t.Fatalf("reload expression after rejected updates: %v", err)
+	}
+	if after.Kind != original.Kind || after.Content != original.Content {
+		t.Fatalf("rejected update mutated learning item: before=%+v after=%+v", original, after)
+	}
+
+	after.Kind = store.LearningKindSkill
+	if err := st.UpdateLearningItem(after); err != nil {
+		t.Fatalf("UpdateLearningItem canonical kind change: %v", err)
+	}
+	changed, err := st.GetLearningItem(original.ID)
+	if err != nil || changed.Kind != store.LearningKindSkill {
+		t.Fatalf("canonical kind update was not persisted: item=%+v err=%v", changed, err)
 	}
 }

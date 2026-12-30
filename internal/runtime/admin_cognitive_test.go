@@ -38,7 +38,7 @@ func TestRuntimeCognitiveDebugEndpoints(t *testing.T) {
 		t.Fatalf("open prepopulate store: %v", err)
 	}
 	if _, err := st.SaveLearningItem(store.LearningItemRecord{
-		Scope: "local:main", Kind: "preference", Title: "回复偏好", Content: "喜欢简洁回答",
+		Scope: "local:main", Kind: "expression", Title: "表达偏好", Content: "喜欢简洁回答",
 		Status: "candidate", Confidence: 0.7,
 	}); err != nil {
 		t.Fatalf("save local learning item: %v", err)

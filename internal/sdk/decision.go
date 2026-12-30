@@ -18,6 +18,10 @@ type Decision struct {
 	Reason     string       `json:"reason,omitempty"`
 	Confidence float64      `json:"confidence,omitempty"`
 	Defer      *Deferral    `json:"defer,omitempty"`
+	// CancelDeferrals 声明本回合应撤销的延迟重投键。典型用途是硬触发回复
+	// 到达后，撤销同一会话中尚未触发的软触发延迟事件，避免旧事件在之后
+	// 再次插话或阻塞新的决策路径。
+	CancelDeferrals []string `json:"cancel_deferrals,omitempty"`
 }
 
 // Deferral 描述“稍后再看”的约束。

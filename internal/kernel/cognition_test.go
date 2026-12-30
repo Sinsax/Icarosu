@@ -75,6 +75,11 @@ func TestTurnEngineCognitiveSnapshotsAreCapturedAfterBeforeHooks(t *testing.T) {
 		ConversationID: "qq:group:100",
 		Summary:        "六字摘要内容",
 		SummaryUpTo:    4,
+		SummaryHealth: &sdk.SummaryHealth{
+			SchemaVersion: 1, SummaryUpTo: 4, Attempts: 3, Successes: 2, Failures: 1,
+			ConsecutiveFailures: 1, LastFailureCode: "invalid_json", LastFailureReason: "bad output",
+			PendingMessages: 2, PendingTokens: 8,
+		},
 		Recent: []sdk.MessageSummary{
 			{Seq: 5, Text: "你好"},   // 2 runes -> 1 token
 			{Seq: 6, Text: "在吗你好"}, // 4 runes -> 2 tokens
@@ -96,6 +101,7 @@ func TestTurnEngineCognitiveSnapshotsAreCapturedAfterBeforeHooks(t *testing.T) {
 				// Mutating snapshots here must not leak into provider-owned storage.
 				turn.Working.Recent[0].Text = "mutated"
 				turn.Working.HotMemories[0].Tags[0] = "mutated"
+				turn.Working.SummaryHealth.LastFailureCode = "mutated"
 				turn.Emotion.Label = "mutated"
 				turn.Learning[0].ToolHints[0] = "mutated"
 				turn.Learning[0].Tags[0] = "mutated"
@@ -137,11 +143,17 @@ func TestTurnEngineCognitiveSnapshotsAreCapturedAfterBeforeHooks(t *testing.T) {
 	if res.Trace.WorkingSummaryTokens != 3 || res.Trace.WorkingRecentTokens != 3 {
 		t.Fatalf("working token estimates = summary:%d recent:%d, want 3/3", res.Trace.WorkingSummaryTokens, res.Trace.WorkingRecentTokens)
 	}
+	if res.Trace.Summary == nil || res.Trace.Summary.SchemaVersion != 1 || res.Trace.Summary.Attempts != 3 ||
+		res.Trace.Summary.Failures != 1 || res.Trace.Summary.LastFailureCode != "invalid_json" ||
+		res.Trace.Summary.PendingMessages != 2 || res.Trace.Summary.PendingTokens != 8 {
+		t.Fatalf("summary health trace = %+v", res.Trace.Summary)
+	}
 	if res.Trace.EmotionBefore == nil || res.Trace.EmotionBefore.Label != "愉快" {
 		t.Fatalf("emotion before trace = %+v", res.Trace.EmotionBefore)
 	}
 	// Provider-owned snapshots must not be mutated by the cloned Turn snapshot.
-	if working.Recent[0].Text != "你好" || working.HotMemories[0].Tags[0] != "drink" {
+	if working.Recent[0].Text != "你好" || working.HotMemories[0].Tags[0] != "drink" ||
+		working.SummaryHealth == nil || working.SummaryHealth.LastFailureCode != "invalid_json" {
 		t.Fatalf("working set clone was not isolated: %+v", working)
 	}
 	if emotion.Label != "愉快" {

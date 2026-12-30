@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"database/sql"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"icarosu/internal/config"
@@ -44,6 +46,55 @@ func TestSaveMemoryItemDeduplicatesByScopeAndContent(t *testing.T) {
 	}
 	if id3 == id1 {
 		t.Fatalf("different scope should get distinct id")
+	}
+}
+
+func TestSaveMemoryItemConcurrentAutoIDsRemainUnique(t *testing.T) {
+	st, err := store.Open(config.StoreConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "concurrent.db")})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	const writers = 64
+	ids := make(chan string, writers)
+	errs := make(chan error, writers)
+	var wg sync.WaitGroup
+	for i := 0; i < writers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id, err := st.SaveMemoryItem(store.MemoryItemRecord{
+				Scope:   "qq:group:concurrent",
+				Kind:    store.MemoryKindFact,
+				Content: fmt.Sprintf("并发自动编号-%d", i),
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			ids <- id
+		}()
+	}
+	wg.Wait()
+	close(ids)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent save: %v", err)
+	}
+	seen := make(map[string]struct{}, writers)
+	for id := range ids {
+		if id == "" {
+			t.Fatal("concurrent save returned an empty id")
+		}
+		if _, exists := seen[id]; exists {
+			t.Fatalf("duplicate auto-generated memory id %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != writers {
+		t.Fatalf("unique ids = %d, want %d", len(seen), writers)
 	}
 }
 
@@ -98,8 +149,8 @@ func TestMigrationV6RemovesDuplicateMemoryItems(t *testing.T) {
 		t.Fatalf("expected duplicates removed, got %+v", items)
 	}
 	report := st.Report(t.Context())
-	if report.Details["schema_version"] != 7 {
-		t.Fatalf("expected schema version 7, got %+v", report.Details)
+	if report.Details["schema_version"] != 9 {
+		t.Fatalf("expected schema version 9, got %+v", report.Details)
 	}
 	// 迁移后再次写入同内容应去重。
 	if _, err := st.SaveMemoryItem(store.MemoryItemRecord{Scope: "qq:group:1", Content: "重复内容"}); err != nil {

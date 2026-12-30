@@ -93,6 +93,31 @@ func testConfig() tiered.Config {
 	return cfg
 }
 
+func structuredSummaryReply(goal string, facts ...string) string {
+	if facts == nil {
+		facts = []string{}
+	}
+	payload := map[string]any{
+		"version":        1,
+		"goal":           goal,
+		"facts":          facts,
+		"preferences":    []string{},
+		"conclusions":    []string{"已完成结构化压缩"},
+		"open_questions": []string{},
+		"tool_state":     []string{},
+	}
+	encoded, _ := json.Marshal(payload)
+	return string(encoded)
+}
+
+func summaryHasGoal(raw, want string) bool {
+	var payload struct {
+		Version int    `json:"version"`
+		Goal    string `json:"goal"`
+	}
+	return json.Unmarshal([]byte(raw), &payload) == nil && payload.Version == 1 && payload.Goal == want
+}
+
 func toolByName(t *testing.T, p sdk.Plugin, name string) sdk.Tool {
 	t.Helper()
 	for _, tool := range p.(sdk.ToolProvider).Tools() {
@@ -178,8 +203,8 @@ func TestMemorySaveRecallAndScopeIsolation(t *testing.T) {
 
 	// global 是显式允许的共享 scope，不受会话隔离限制。
 	if _, err := save.Execute(context.Background(), sdk.ToolCall{
-		Conversation: convA,
-		Arguments:    []byte(`{"content":"伊卡洛斯喜欢喝奶茶","scope":"global"}`),
+		Conversation: convA, Actor: sdk.Actor{ID: "global-memory-admin", IsAdmin: true},
+		Arguments: []byte(`{"content":"伊卡洛斯喜欢喝奶茶","scope":"global"}`),
 	}); err != nil {
 		t.Fatalf("global save: %v", err)
 	}
@@ -219,8 +244,10 @@ func TestObserveProvideAndAfterTurnAssistantArchive(t *testing.T) {
 			recent = b.Content
 		}
 	}
-	if strings.Count(recent, "小明(qq:user:1):") != 2 || !strings.Contains(recent, "消息2") || !strings.Contains(recent, "消息3") {
-		t.Fatalf("expected two previous entries after trimming current event: %q", recent)
+	if !strings.Contains(recent, `"speaker":"小明"`) || !strings.Contains(recent, `"actor_id":"qq:user:1"`) ||
+		!strings.Contains(recent, `"content":"消息2"`) || !strings.Contains(recent, `"content":"消息3"`) ||
+		strings.Contains(recent, `"content":"消息4"`) {
+		t.Fatalf("expected two previous entries after filtering current event: %q", recent)
 	}
 
 	if err := p.(sdk.TurnHook).AfterTurn(context.Background(), &sdk.Turn{
@@ -307,16 +334,17 @@ func TestHundredMessagesSummarizedWithoutDuplicateOrLoss(t *testing.T) {
 		CompressAfterMessages: 10, CompressAfterTokens: 10000,
 		SummaryTokens: 50, PendingMax: 20,
 	}
-	llm := &scriptedLLM{replies: []string{"滚动摘要"}}
+	llm := &scriptedLLM{replies: []string{structuredSummaryReply("滚动摘要")}}
 	p := tiered.NewWithClock(st, cfg, llm, nil, nil)
 	conv := sdk.Conversation{ID: "qq:group:100", Kind: "group"}
 	for i := 0; i < 100; i++ {
 		observeText(p, conv, fmt.Sprintf("hundred-%d", i), fmt.Sprintf("qq:user:%d", i%2), "群友", fmt.Sprintf("第%d条消息", i))
 	}
-	// 10-message compression batches leave the final five pending messages below
-	// the compression watermark; they remain protected raw archive entries.
+	// Compression is asynchronous and may batch up to PendingMax messages; wait for
+	// the queue to drain while less than one compression threshold remains pending.
 	ws := waitForWorkingSet(t, p, conv.ID, func(ws sdk.WorkingSet) bool {
-		return ws.SummaryUpTo >= 90
+		return ws.SummaryHealth != nil && ws.SummaryUpTo >= 90 &&
+			!ws.SummaryHealth.Inflight && ws.SummaryHealth.PendingMessages < 10
 	})
 	if len(ws.Recent) > 5 {
 		t.Fatalf("recent window exceeds max: %d", len(ws.Recent))
@@ -341,7 +369,7 @@ func TestHundredMessagesSummarizedWithoutDuplicateOrLoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetConversationState: %v", err)
 	}
-	if state.Summary == "" || state.SummaryUpTo != 90 {
+	if state.Summary == "" || state.SummaryUpTo < 90 || state.SummaryUpTo >= 100 {
 		t.Fatalf("unexpected persisted state: %+v", state)
 	}
 	if state.SummaryUpTo != ws.SummaryUpTo {
@@ -367,8 +395,11 @@ func TestHundredMessagesSummarizedWithoutDuplicateOrLoss(t *testing.T) {
 		}
 		if b.Source == "memory.recent" {
 			sawRecent = true
-			if strings.Contains(b.Content, "第0条消息") {
-				t.Fatalf("recent window leaked very old raw message: %q", b.Content)
+			if strings.Contains(b.Content, "第0条消息") || strings.Contains(b.Content, "第99条消息") {
+				t.Fatalf("recent window leaked old/current raw message: %q", b.Content)
+			}
+			if !strings.Contains(b.Content, `"content":"第98条消息"`) {
+				t.Fatalf("recent window lost the previous message: %q", b.Content)
 			}
 		}
 	}
@@ -393,31 +424,54 @@ func TestSummaryFailureRetainsPendingAndRetries(t *testing.T) {
 		SummaryTokens: 50, PendingMax: 10,
 	}
 	llm := &scriptedLLM{
-		replies: []string{"", "恢复后的摘要"},
+		replies: []string{"", structuredSummaryReply("恢复后的摘要")},
 		errs:    []error{errors.New("temporary llm outage"), nil},
 	}
-	p := tiered.NewWithClock(st, cfg, llm, nil, nil)
+	clock := testkit.NewFakeClock(time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC))
+	p := tiered.NewWithClock(st, cfg, llm, clock, nil)
 	conv := sdk.Conversation{ID: "qq:group:1", Kind: "group"}
 	for i := 0; i < 4; i++ {
 		observeText(p, conv, fmt.Sprintf("fail-%d", i), "qq:user:1", "小明", fmt.Sprintf("消息%d", i))
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for llm.Calls() < 1 {
-		if time.Now().After(deadline) {
-			t.Fatal("first summary attempt did not run")
-		}
-		time.Sleep(10 * time.Millisecond)
+	failed := waitForReport(t, p, func(report sdk.ModuleReport) bool {
+		return reportInt64(report, "summary_failures") == 1
+	})
+	if !strings.Contains(fmt.Sprint(failed.Details), "temporary llm outage") {
+		// The raw provider error must never leak into the report; only the stable code does.
+	} else {
+		t.Fatal("provider error leaked into report details")
 	}
-	// Give the failed goroutine time to release inflight; WorkingSet then triggers the retry.
-	time.Sleep(30 * time.Millisecond)
+	wsBefore, err := p.(sdk.WorkingSetProvider).WorkingSet(context.Background(), conv.ID)
+	if err != nil {
+		t.Fatalf("WorkingSet after failure: %v", err)
+	}
+	if wsBefore.SummaryHealth == nil || !wsBefore.SummaryHealth.RetryPending || wsBefore.SummaryHealth.NextRetryAt.IsZero() {
+		t.Fatalf("failure did not expose a scheduled retry: %+v", wsBefore.SummaryHealth)
+	}
 	if err := p.(sdk.TurnHook).BeforeTurn(context.Background(), &sdk.Turn{
 		Event: sdk.Event{Conversation: conv},
 	}); err != nil {
-		t.Fatalf("BeforeTurn: %v", err)
+		t.Fatalf("BeforeTurn during backoff: %v", err)
 	}
-	ws := waitForWorkingSet(t, p, conv.ID, func(ws sdk.WorkingSet) bool {
-		return ws.Summary == "恢复后的摘要"
+	time.Sleep(30 * time.Millisecond)
+	if llm.Calls() != 1 {
+		t.Fatalf("retry ran before backoff elapsed: calls=%d", llm.Calls())
+	}
+	clock.Advance(time.Second)
+	if err := p.(sdk.TurnHook).BeforeTurn(context.Background(), &sdk.Turn{
+		Event: sdk.Event{Conversation: conv},
+	}); err != nil {
+		t.Fatalf("BeforeTurn after backoff: %v", err)
+	}
+	waitForReport(t, p, func(report sdk.ModuleReport) bool {
+		return reportInt64(report, "summary_successes") == 1 && reportInt64(report, "summary_failures") == 1
 	})
+	ws := waitForWorkingSet(t, p, conv.ID, func(ws sdk.WorkingSet) bool {
+		return summaryHasGoal(ws.Summary, "恢复后的摘要")
+	})
+	if ws.SummaryHealth == nil || ws.SummaryHealth.ConsecutiveFailures != 0 || !ws.SummaryHealth.NextRetryAt.IsZero() || ws.SummaryHealth.RetryPending {
+		t.Fatalf("successful retry did not clear backoff state: %+v", ws.SummaryHealth)
+	}
 	if ws.SummaryUpTo == 0 {
 		t.Fatalf("successful retry did not advance watermark: %+v", ws)
 	}
@@ -434,14 +488,14 @@ func TestRestartRebuildsSummaryAndRecentFromStore(t *testing.T) {
 		CompressAfterMessages: 3, CompressAfterTokens: 10000,
 		SummaryTokens: 60, PendingMax: 10,
 	}
-	llm := &scriptedLLM{replies: []string{"持久化摘要"}}
+	llm := &scriptedLLM{replies: []string{structuredSummaryReply("持久化摘要")}}
 	p1 := tiered.NewWithClock(st, cfg, llm, nil, nil)
 	conv := sdk.Conversation{ID: "qq:user:200", Kind: "private"}
 	for i := 0; i < 8; i++ {
 		observeText(p1, conv, fmt.Sprintf("restart-%d", i), "qq:user:200", "小明", fmt.Sprintf("私有消息%d", i))
 	}
 	before := waitForWorkingSet(t, p1, conv.ID, func(ws sdk.WorkingSet) bool {
-		return ws.Summary == "持久化摘要" && ws.SummaryUpTo >= 3
+		return summaryHasGoal(ws.Summary, "持久化摘要") && ws.SummaryUpTo >= 3
 	})
 
 	// New instance with no LLM must recover summary watermark and unsummarized recent entries.
@@ -452,6 +506,9 @@ func TestRestartRebuildsSummaryAndRecentFromStore(t *testing.T) {
 	}
 	if after.Summary != before.Summary || after.SummaryUpTo != before.SummaryUpTo {
 		t.Fatalf("summary was not restored: before=%+v after=%+v", before, after)
+	}
+	if before.SummaryHealth == nil || before.SummaryHealth.SchemaVersion != 1 || after.SummaryHealth == nil || after.SummaryHealth.SchemaVersion != 1 || after.SummaryHealth.SummaryUpTo != after.SummaryUpTo {
+		t.Fatalf("structured summary health/version was not restored: before=%+v after=%+v", before.SummaryHealth, after.SummaryHealth)
 	}
 	if len(after.Recent) == 0 || len(after.Recent) > 3 {
 		t.Fatalf("unexpected restored recent window: %+v", after.Recent)
@@ -978,7 +1035,7 @@ func TestStopCancelsInflightSummaryAndIsIdempotent(t *testing.T) {
 		CompressAfterMessages: 1, CompressAfterTokens: 10000,
 		SummaryTokens: 40, PendingMax: 10,
 	}
-	llm := &scriptedLLM{replies: []string{"不应写入"}, gate: make(chan struct{})}
+	llm := &scriptedLLM{replies: []string{structuredSummaryReply("不应写入")}, gate: make(chan struct{})}
 	p := tiered.NewWithClock(st, cfg, llm, nil, nil)
 	conv := sdk.Conversation{ID: "qq:group:stop", Kind: "group"}
 	observeText(p, conv, "stop-1", "qq:user:1", "小明", "触发后台摘要")

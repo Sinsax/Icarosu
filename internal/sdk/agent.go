@@ -50,6 +50,15 @@ type Emitter interface {
 	EmitAfter(ctx context.Context, delay time.Duration, ev Event) error
 }
 
+// KeyedEmitter 是 Emitter 的可选扩展：同一 CancelKey 的延迟事件互相替换，
+// 并可由 Decider 通过 Decision.CancelDeferrals 显式撤销。只实现 Emitter 的
+// 旧调用方保持原有行为。
+type KeyedEmitter interface {
+	Emitter
+	EmitAfterKeyed(ctx context.Context, delay time.Duration, ev Event, cancelKey string) error
+	CancelDeferred(cancelKey string)
+}
+
 // Responder 是可选接口：替代内核默认“LLM + 工具循环”的生成策略（单例）。
 type Responder interface {
 	ID() string
